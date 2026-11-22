@@ -304,12 +304,14 @@ async function main() {
   await step(`fill_by_uid text=${textUid} -> "hello"`, async () => {
     console.log(await mcp.callTool("fill_by_uid", { pageIdx: idx, uid: textUid, value: "hello" }));
   });
+  // evaluate_script redacts input values it echoes (0d6e04f), so compare in the page and
+  // return only the verdict.
   const textValue = await mcp.callTool("evaluate_script", {
     pageIdx: idx,
-    code: "return document.getElementById('text-input').value;",
+    code: "return document.getElementById('text-input').value === 'hello';",
   });
-  console.log(`> text input value -> "${textValue}"`);
-  if (textValue !== "hello") throw new Error(`expected "hello", got "${textValue}"`);
+  console.log(`> text input value is "hello" -> ${textValue}`);
+  if (String(textValue).trim() !== "true") throw new Error(`text input is not "hello" (${textValue})`);
 
   await step("fill_form_by_uid (email + textarea)", async () => {
     console.log(
@@ -324,15 +326,15 @@ async function main() {
   });
   const emailValue = await mcp.callTool("evaluate_script", {
     pageIdx: idx,
-    code: "return document.getElementById('email-input').value;",
+    code: "return document.getElementById('email-input').value === 'test@example.com';",
   });
   const taValue = await mcp.callTool("evaluate_script", {
     pageIdx: idx,
-    code: "return document.getElementById('ta').value;",
+    code: "return document.getElementById('ta').value === 'multi\\nline';",
   });
   console.log(`> email -> "${emailValue}", textarea -> ${JSON.stringify(taValue)}`);
-  if (emailValue !== "test@example.com") throw new Error(`email mismatch: ${emailValue}`);
-  if (taValue !== "multi\nline") throw new Error(`textarea mismatch: ${taValue}`);
+  if (String(emailValue).trim() !== "true") throw new Error(`email mismatch (${emailValue})`);
+  if (String(taValue).trim() !== "true") throw new Error(`textarea mismatch (${taValue})`);
 
   await step(`click_by_uid btn=${btnUid}`, async () => {
     console.log(await mcp.callTool("click_by_uid", { pageIdx: idx, uid: btnUid }));

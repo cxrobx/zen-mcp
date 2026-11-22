@@ -1,3 +1,5 @@
+import type { ActionNetwork } from "./network.js";
+
 export const Methods = {
   ContainersList: "containers.list",
   PagesList: "pages.list",
@@ -28,6 +30,7 @@ export const Methods = {
   DomPressKey: "dom.pressKey",
   DomScroll: "dom.scroll",
   DomTrustedPoint: "dom.trustedPoint",
+  NetworkList: "network.list",
   CookiesGet: "cookies.get",
   CookiesSet: "cookies.set",
   CookiesClear: "cookies.clear",
@@ -189,6 +192,8 @@ export interface ClearSnapshotParams {
 export interface UidActionParams {
   tabId: number;
   uid: string;
+  /** dom.click only: report the requests the click set off (default true). */
+  watchNetwork?: boolean;
 }
 
 export interface FillParams extends UidActionParams {
@@ -272,6 +277,8 @@ export interface LocatorParams {
   tabId: number;
   locator: LocatorSpec;
   timeoutMs?: number;
+  /** dom.clickByLocator only: report the requests the click set off (default true). */
+  watchNetwork?: boolean;
 }
 
 export interface LocatorActionResult {
@@ -305,6 +312,8 @@ export interface InteractionResult extends TabIdResult {
    */
   opensNewTab?: string;
   feedback?: ActionFeedback;
+  /** Requests the click set off (extension >= 0.0.28, clicks only, unless watchNetwork: false). */
+  network?: ActionNetwork;
 }
 
 /**

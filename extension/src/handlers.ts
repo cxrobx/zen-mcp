@@ -23,6 +23,8 @@ import {
   type InteractionResult,
   type LocatorParams,
   type LocatorSpec,
+  type NetworkListParams,
+  type NetworkListResult,
   Methods,
   type NavigateHistoryParams,
   type NavigatePageParams,
@@ -58,6 +60,9 @@ import {
   type TypeByLocatorParams,
   type UidActionParams,
 } from "@zen-mcp/shared";
+import { currentSeq, listNetwork, startNetworkCapture, watchAfter } from "./network.js";
+
+startNetworkCapture();
 
 export type Handler = (params: unknown) => Promise<unknown>;
 
@@ -562,14 +567,20 @@ async function collectFeedback(
 async function withFeedback(
   tabId: number,
   action: () => Promise<Omit<InteractionResult, "tabId" | "feedback"> | void>,
+  opts: { watchNetwork?: boolean } = {},
 ): Promise<InteractionResult> {
   const beforeTab = await browser.tabs.get(tabId);
   const before = { url: beforeTab.url ?? "", title: beforeTab.title ?? "" };
+  const seqBefore = currentSeq();
   const actionResult = (await action()) ?? {};
+  // Network first: waiting for the click's requests also gives a navigation time to commit,
+  // so the page line read after it is less often the page the click just left.
+  const network = opts.watchNetwork ? await watchAfter(tabId, seqBefore) : undefined;
   return {
     tabId,
     ...actionResult,
     feedback: await collectFeedback(tabId, before),
+    ...(network ? { network } : {}),
   };
 }
 
@@ -1677,6 +1688,7 @@ export const handlers: Record<string, Handler> = {
         [{ kind: "click", selector: entry.css }],
         { frameId: entry.frameId },
       ),
+      { watchNetwork: params.watchNetwork !== false },
     );
   },
 
@@ -1802,11 +1814,25 @@ export const handlers: Record<string, Handler> = {
 
   [Methods.DomClickByLocator]: async (raw): Promise<InteractionResult> => {
     const { tabId, locator, timeoutMs } = requireLocatorParams(raw);
-    return withFeedback(tabId, async () =>
-      executeInMain(tabId, runInteractionCommand, [
-        { kind: "click", locator, timeoutMs },
-      ]),
+    return withFeedback(
+      tabId,
+      async () =>
+        executeInMain(tabId, runInteractionCommand, [
+          { kind: "click", locator, timeoutMs },
+        ]),
+      { watchNetwork: (raw as LocatorParams).watchNetwork !== false },
     );
+  },
+
+  [Methods.NetworkList]: async (raw): Promise<NetworkListResult> => {
+    const p = raw as NetworkListParams;
+    const tabId = requireNumber(p?.tabId, "tabId");
+    return listNetwork({
+      tabId,
+      ...(typeof p.sinceSeq === "number" ? { sinceSeq: p.sinceSeq } : {}),
+      ...(typeof p.match === "string" && p.match ? { match: p.match } : {}),
+      ...(typeof p.limit === "number" ? { limit: p.limit } : {}),
+    });
   },
 
   // Opt-in trusted input (T299). This is the ONE handler that deliberately brings a tab and

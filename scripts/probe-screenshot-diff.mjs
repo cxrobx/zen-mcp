@@ -4,7 +4,8 @@
 // pixels can tell). Asserts the baseline, an unchanged re-capture returning no image, and the
 // recolour reported with a box over the middle swatch and a cropped image. Real
 // tabs.captureTab output, so it also proves the decoder reads what Firefox writes.
-// Opens one background tab in --container and closes it. Nav memory off.
+// Opens one background tab in --container and closes it. Nav memory off. Diff is hidden by
+// default since its benchmark (docs/feature-benchmark.md), so this sets ZEN_MCP_ENABLE.
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { dirname, resolve } from "node:path";
@@ -63,7 +64,7 @@ const http = createServer((_req, res) => { res.writeHead(200, { "content-type": 
 await new Promise((r) => http.listen(PORT, "127.0.0.1", r));
 const url = `http://127.0.0.1:${PORT}/fixture`;
 
-const server = spawn("node", [resolve(root, "server/dist/index.js")], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ZEN_MCP_NAV_MEMORY: "0" } });
+const server = spawn("node", [resolve(root, "server/dist/index.js")], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ZEN_MCP_NAV_MEMORY: "0", ZEN_MCP_ENABLE: "screenshot_diff" } });
 server.stderr.on("data", (c) => process.stderr.write(`[mcp] ${c}`));
 await sleep(500);
 const mcp = new McpClient(server);

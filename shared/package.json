@@ -20,6 +20,10 @@
     "./credential-redact": {
       "types": "./dist/credential-redact.d.ts",
       "default": "./dist/credential-redact.js"
+    },
+    "./network": {
+      "types": "./dist/network.d.ts",
+      "default": "./dist/network.js"
     }
   },
   "scripts": {

@@ -21,6 +21,8 @@ import {
   type NavMemoryQueryResult,
   type NavMemoryStatsResult,
   type NavNote,
+  type NetworkListResult,
+  formatNetEntry,
   type NewPageResult,
   type PageInfo,
   type PagesListResult,
@@ -337,9 +339,16 @@ function formatSnapshotTree(node: SnapshotNode | null, indent = 0): string {
 /**
  * Features the benchmark can switch off to measure them (ZEN_MCP_DISABLE=screenshot_diff,network).
  * Off means the tool surface looks as it did before the feature: no parameter, no tool, no line.
+ * screenshot_diff is off unless ZEN_MCP_ENABLE names it: it failed its off/on benchmark
+ * (2026-11-22, docs/feature-benchmark.md) - agents never used it - so it is kept but hidden,
+ * the way navigate_goal was.
  */
+const OFF_BY_DEFAULT = new Set(["screenshot_diff"]);
+
 export function featureOff(name: "screenshot_diff" | "network"): boolean {
-  return (process.env.ZEN_MCP_DISABLE ?? "").split(",").map((s) => s.trim()).includes(name);
+  const list = (v: string | undefined) => (v ?? "").split(",").map((s) => s.trim());
+  if (list(process.env.ZEN_MCP_DISABLE).includes(name)) return true;
+  return OFF_BY_DEFAULT.has(name) && !list(process.env.ZEN_MCP_ENABLE).includes(name);
 }
 
 // Last diff capture per tab, this session only. A few tabs is plenty; each is a raw RGBA frame.
@@ -1498,6 +1507,7 @@ export function registerTools(
         const r = await daemon.call<InteractionResult>(Methods.DomClick, {
           tabId: page.tabId,
           uid,
+          watchNetwork: !featureOff("network"),
         });
         return okWithFeedback(`clicked uid=${uid} on tabId=${page.tabId}`, r, { click: true });
       } catch (err) {
@@ -1677,6 +1687,47 @@ export function registerTools(
       }
     },
   );
+
+  if (!featureOff("network")) {
+    server.registerTool(
+      "get_network_requests",
+      {
+        title: "Get network requests",
+        description:
+          "List what one tab's page asked the network for: fetch/XHR, page and frame loads, beacons and websockets, newest last, as METHOD url -> status (ms). Metadata only - no headers, no bodies, and query values whose key names a credential are masked. Use it to see whether a save or search request went out and how it ended, instead of evaluate_script over performance entries. A click's own result already lists the requests it sent; this is for later ones, or for a page you did not click. Recorded from when the extension started; each tab keeps its newest 150.",
+        inputSchema: {
+          ...targetShape(),
+          match: z.string().optional().describe("Case-insensitive substring of the URL, e.g. /api/ or graphql"),
+          sinceSeq: z.number().int().nonnegative().optional().describe("Only requests after this seq (each result prints the current seq)"),
+          limit: z.number().int().min(1).max(100).optional().describe("Newest N after filtering (default 20)"),
+        },
+      },
+      async ({ pageIdx, tabId, expectTabSet, match, sinceSeq, limit }) => {
+        try {
+          const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
+          let r: NetworkListResult;
+          try {
+            r = await daemon.call<NetworkListResult>(Methods.NetworkList, {
+              tabId: page.tabId,
+              ...(match ? { match } : {}),
+              ...(typeof sinceSeq === "number" ? { sinceSeq } : {}),
+              ...(typeof limit === "number" ? { limit } : {}),
+            });
+          } catch (err) {
+            if (/unknown method|no handler|not (a )?function/i.test(err instanceof Error ? err.message : String(err))) {
+              return fail(new Error("this extension predates network capture; update it to 0.0.28 or later"));
+            }
+            throw err;
+          }
+          const head = `${r.entries.length} of ${r.matched} matching request${r.matched === 1 ? "" : "s"} on tabId=${r.tabId}${match ? ` (url contains "${match}")` : ""}; seq now ${r.seq}${r.dropped ? `; ${r.dropped} older dropped` : ""}`;
+          const lines = r.entries.map((e) => `#${e.seq} ${formatNetEntry(e, page.url)}`);
+          return ok([head, ...lines].join("\n"));
+        } catch (err) {
+          return fail(err);
+        }
+      },
+    );
+  }
 
   server.registerTool(
     "screenshot_page",
@@ -2124,6 +2175,7 @@ export function registerTools(
         const r = await daemon.call<InteractionResult>(Methods.DomClickByLocator, {
           tabId: page.tabId,
           locator,
+          watchNetwork: !featureOff("network"),
           ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
         });
         return okWithFeedback(`clicked ${selector}`, r, { click: true });

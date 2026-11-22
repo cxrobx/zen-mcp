@@ -1,4 +1,4 @@
-import type { InteractionResult } from "@zen-mcp/shared";
+import { formatNetEntry, type InteractionResult } from "@zen-mcp/shared";
 import { maskCredentials } from "@zen-mcp/shared/credential-redact";
 
 // Masks before cutting, so a key keeps its real last four instead of the four characters that
@@ -39,9 +39,29 @@ export function feedbackLine(r: InteractionResult, opts: FeedbackOptions = {}): 
     ? ` active=${fb.activeElement.tag}${fb.activeElement.name ? ` name="${truncateOneLine(fb.activeElement.name, 60)}"` : ""}`
     : "";
   const label = opts.click ? "page right after the click" : "page";
-  const pending =
-    opts.click && !fb.navigated
-      ? "\nurl unchanged so far - if this click should load a new page, that load would not show here yet, so wait_for its url or text before concluding it did nothing"
-      : "";
-  return `\n${label}: ${fb.title ? `"${truncateOneLine(fb.title, 80)}" ` : ""}${fb.url}${fb.navigated ? " navigated" : ""}${active}${pending}${covered}${newTab}`;
+  const net = r.network;
+  const loadStarted = net?.requests.some((e) => e.type === "main_frame") ?? false;
+  let pending = "";
+  if (opts.click && !fb.navigated) {
+    if (!net) {
+      pending = "\nurl unchanged so far - if this click should load a new page, that load would not show here yet, so wait_for its url or text before concluding it did nothing";
+    } else if (loadStarted) {
+      pending = "\na page load started (below) - wait_for its url or text before reading the page";
+    }
+  }
+  return `\n${label}: ${fb.title ? `"${truncateOneLine(fb.title, 80)}" ` : ""}${fb.url}${fb.navigated ? " navigated" : ""}${active}${pending}${networkLines(r, fb.url)}${covered}${newTab}`;
+}
+
+// What the click sent and how it ended, so "did the save work?" is in the click's own answer
+// instead of a wait_for / get_page_text / evaluate_script(performance...) round after it.
+export function networkLines(r: InteractionResult, pageUrl: string): string {
+  const net = r.network;
+  if (!net) return "";
+  if (net.requests.length === 0) return "\nrequests: none started within 250ms of the click";
+  const lines = net.requests.map((e) => `\n  ${formatNetEntry(e, pageUrl)}`).join("");
+  const tail = [
+    net.pending ? `${net.pending} still pending after 3s (get_network_requests to check again)` : "",
+    net.more ? `${net.more} more not listed (get_network_requests)` : "",
+  ].filter(Boolean).join("; ");
+  return `\nrequests this click sent:${lines}${tail ? `\n  ${tail}` : ""}`;
 }
