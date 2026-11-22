@@ -35,6 +35,7 @@
     "extension:sign": "npm run sign -w extension",
     "test:trusted-lock": "npm run build:shared && npm run build:server && node --test scripts/trusted-lock.test.mjs",
     "test:evaluate-async": "npm run build:shared && npm run build:server && node --test scripts/evaluate-async.test.mjs",
+    "test:screenshot-diff": "npm run build:shared && npm run build:server && node --test scripts/screenshot-diff.test.mjs",
     "test:batch": "npm run build:shared && npm run build:daemon && npm run build:server && node --test scripts/batch.test.mjs"
   },
   "devDependencies": {

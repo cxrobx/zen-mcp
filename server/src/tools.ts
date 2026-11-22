@@ -80,6 +80,7 @@ import {
   routeSummaryLine,
 } from "./routes.js";
 import { isSpaceMarkerUrl, spaceMarkerUrl } from "./space-marker.js";
+import { type DiffCapture, decodePng, diffReport } from "./png-diff.js";
 
 export interface ScopeRef {
   current: FirefoxContainer | null;
@@ -331,6 +332,28 @@ function formatSnapshotTree(node: SnapshotNode | null, indent = 0): string {
   const lines = [`${pad}${parts.join(" ")}`];
   for (const child of node.children) lines.push(formatSnapshotTree(child, indent + 1));
   return lines.join("\n");
+}
+
+/**
+ * Features the benchmark can switch off to measure them (ZEN_MCP_DISABLE=screenshot_diff,network).
+ * Off means the tool surface looks as it did before the feature: no parameter, no tool, no line.
+ */
+export function featureOff(name: "screenshot_diff" | "network"): boolean {
+  return (process.env.ZEN_MCP_DISABLE ?? "").split(",").map((s) => s.trim()).includes(name);
+}
+
+// Last diff capture per tab, this session only. A few tabs is plenty; each is a raw RGBA frame.
+const DIFF_CAPTURES = new Map<number, DiffCapture>();
+const DIFF_CAPTURE_TABS = 6;
+
+function rememberDiffCapture(tabId: number, cap: DiffCapture): void {
+  DIFF_CAPTURES.delete(tabId);
+  DIFF_CAPTURES.set(tabId, cap);
+  while (DIFF_CAPTURES.size > DIFF_CAPTURE_TABS) {
+    const oldest = DIFF_CAPTURES.keys().next().value;
+    if (oldest === undefined) break;
+    DIFF_CAPTURES.delete(oldest);
+  }
 }
 
 function dataUrlToBase64(dataUrl: string): string {
@@ -1665,14 +1688,25 @@ export function registerTools(
         ...targetShape(),
         format: z.enum(["jpeg", "png"]).optional(),
         quality: z.number().int().min(0).max(100).optional(),
+        ...(featureOff("screenshot_diff")
+          ? {}
+          : {
+              diff: z
+                .boolean()
+                .optional()
+                .describe(
+                  "Compare with this tab's previous diff: true capture instead of looking at a whole new screenshot. Returns the changed share and bounding box, and as the image only the changed region - or no image when nothing visibly changed. The first call stores the baseline. Use it to check whether an action did anything on screen. Forces PNG.",
+                ),
+            }),
       },
     },
-    async ({ pageIdx, tabId, expectTabSet, format, quality }) => {
+    async ({ pageIdx, tabId, expectTabSet, format, quality, diff }: { pageIdx?: number; tabId?: number; expectTabSet?: string; format?: "jpeg" | "png"; quality?: number; diff?: boolean }) => {
       try {
         const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
         const params: { tabId: number; format?: "jpeg" | "png"; quality?: number } = {
           tabId: page.tabId,
         };
+        if (diff) format = "png";
         if (format) params.format = format;
         if (typeof quality === "number") params.quality = quality;
         const r = await daemon.call<ScreenshotPageResult>(Methods.PagesScreenshot, {
@@ -1688,6 +1722,14 @@ export function registerTools(
               : r.masked > 0
                 ? ` - ${r.masked} credential-shaped string${r.masked === 1 ? "" : "s"} masked in the page for the capture`
                 : "";
+        if (diff) {
+          const raw = Buffer.from(base64, "base64");
+          const cur: DiffCapture = { img: decodePng(raw), at: Date.now() };
+          const report = diffReport(DIFF_CAPTURES.get(r.tabId), cur, raw);
+          rememberDiffCapture(r.tabId, cur);
+          const text = `screenshot diff of tabId=${r.tabId}: ${report.text}${maskNote}`;
+          return report.png ? okWithImage(text, report.png.toString("base64"), "image/png") : ok(text);
+        }
         return okWithImage(
           `screenshot of tabId=${r.tabId} (${base64.length} bytes base64, ${mimeType})${maskNote}`,
           base64,
