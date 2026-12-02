@@ -1,5 +1,16 @@
 # Changelog
 
+## evaluate_script: an empty password field is not "no saved login" (2026-12-02, server only)
+
+- When `evaluate_script` code looks at login fields (`password`, `:autofill`, `autocomplete`) and
+  its result shows an empty password input, the result now ends with a note: Zen's password
+  manager fills on its own schedule (after the load, after a multi-step form shows its password
+  step, or on focus), so wait, focus the field and recheck at least twice over ~10 s before
+  handing the login back.
+- Why: on 2026-12-02 an agent checked a Google re-auth form ~4 s after clicking Next, saw an empty
+  field, and told the user to type the password; Zen filled it moments later.
+- Test: `npm run test:autofill-hint` (pure).
+
 ## `batch`: several tools in one call (2026-11-13, server only)
 
 - New tool `batch` runs up to 25 of the server's tools in order and returns every step's

@@ -48,6 +48,7 @@ import {
 import { ZenToolError } from "./errors.js";
 import { type FeedbackOptions, feedbackLine, truncateOneLine } from "./feedback.js";
 import { continueCursor, withResponseBudget } from "./response-budget.js";
+import { autofillPendingHint } from "./autofill-hint.js";
 import { parseLocator } from "./locator.js";
 import { type TrustedClickResult, trustedClick, trustedKey, xpathLiteral } from "./trusted.js";
 import {
@@ -1681,7 +1682,8 @@ export function registerTools(
             : typeof r.result === "string"
               ? r.result
               : JSON.stringify(r.result, null, 2);
-        return ok(withResponseBudget(text, maxBytes).text);
+        const hint = autofillPendingHint(code, r.result);
+        return ok(withResponseBudget(text, maxBytes).text + (hint ? `\n${hint}` : ""));
       } catch (err) {
         return fail(err);
       }
