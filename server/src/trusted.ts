@@ -25,7 +25,7 @@ import {
 import type { DaemonClient } from "./daemon-client.js";
 import { ZenToolError } from "./errors.js";
 
-const ZEN_BUNDLE_ID = "app.zen-browser.zen";
+export const ZEN_BUNDLE_ID = "app.zen-browser.zen";
 const HELPER_TIMEOUT_MS = 10_000;
 // Two reads of the point a few hundred ms apart may differ by sub-pixel layout; anything
 // more means the page moved, and the click would land somewhere else.
@@ -38,7 +38,7 @@ export function helperPath(): string {
   );
 }
 
-function runHelper(args: string[]): Promise<Record<string, unknown>> {
+export function runHelper(args: string[]): Promise<Record<string, unknown>> {
   const bin = helperPath();
   if (!existsSync(bin)) {
     throw new ZenToolError(
@@ -134,13 +134,16 @@ export async function trustedClick(
   tabId: number,
   target: TrustedTarget,
   timeoutMs?: number,
+  opts: { keepFront?: boolean } = {},
 ): Promise<TrustedClickResult> {
   const before = await runHelper(["front"]);
   const locked = lockedRefusal(before, "click");
   if (locked) throw locked;
   const highestBefore = await highestTabId(daemon);
   const priorPid = typeof before.pid === "number" ? before.pid : 0;
-  const restorePid = before.bundleId === ZEN_BUNDLE_ID ? 0 : priorPid;
+  // keepFront: a multi-step sequence (use_saved_login) needs Zen to stay in front after the
+  // click, since the browser's popups close when it loses focus; the caller hands focus back.
+  const restorePid = opts.keepFront || before.bundleId === ZEN_BUNDLE_ID ? 0 : priorPid;
 
   // Focus settles asynchronously (a window that just closed, a Zen space switch), so a
   // prepare refused only for focus is retried; every other refusal is final.

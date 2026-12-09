@@ -3,13 +3,16 @@
 // field is focused. An agent that checks once, ~4 s after clicking Next, sees an empty field and
 // tells Chris there is no saved login, while the manager fills it moments later (2026-12-02,
 // accounts.google.com re-auth). So an evaluate_script that reads an empty password field gets a
-// note saying that one look proves nothing yet.
+// note saying that one look proves nothing yet, and pointing at use_saved_login, which opens the
+// browser's saved-login dropdown that a sibling-subdomain login only ever appears in.
 
 export const AUTOFILL_PENDING_HINT =
   "note: a password field is empty, but Zen's password manager fills on its own schedule " +
   "(after the load, after a multi-step form shows its password step, or on focus), so this one " +
   "look does not mean there is no saved login. Before handing the login back: wait_for a few " +
-  "seconds, click or focus the username/password field, and recheck at least twice over ~10 s.";
+  "seconds and recheck, then run use_saved_login on this tab. A login saved for a sibling " +
+  "subdomain is never autofilled and shows ONLY in the browser's own dropdown on the focused " +
+  "field, which no snapshot, script or screenshot_page can see; use_saved_login opens and reads it.";
 
 const MENTIONS_LOGIN = /password|:autofill|autocomplete/i;
 

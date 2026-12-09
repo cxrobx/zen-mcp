@@ -9,7 +9,7 @@ Per-tab tools take `tabId` (durable) or `pageIdx` (positional) — see [Addressi
 | **Containers** | `list_containers`, `container_routes`, `set_default_container`, `new_page_in_container` |
 | **Pages** | `open_url`, `list_pages`, `new_page`, `navigate_page`, `select_page`, `close_page`, `navigate_history`, `screenshot_page` |
 | **DOM read** | `take_snapshot`, `clear_snapshot`, `resolve_uid_to_selector`, `evaluate_script`, `get_page_text`, `read_page`, `find_by_text`, `wait_for` |
-| **DOM actions** | `click_by_uid`, `hover_by_uid`, `fill_by_uid`, `fill_form_by_uid`, `drag_by_uid_to_uid`, `click`, `hover`, `fill`, `fill_secret`, `type`, `drag`, `select_option`, `press_key`, `scroll` |
+| **DOM actions** | `click_by_uid`, `hover_by_uid`, `fill_by_uid`, `fill_form_by_uid`, `drag_by_uid_to_uid`, `click`, `hover`, `fill`, `fill_secret`, `use_saved_login`, `type`, `drag`, `select_option`, `press_key`, `scroll` |
 | **Cookies/storage** | `get_cookies`, `set_cookies`, `clear_cookies`, `get_storage`, `set_storage`, `clear_storage` |
 | **Network** | `get_network_requests` (click results also list the requests a click sent) |
 | **Diagnostics** | `get_firefox_info` |
@@ -44,6 +44,20 @@ A secret may only be filled into a host it is **explicitly bound to**, in `$XDG_
 ```
 
 Host match is **exact** (binding `example.com` does not cover `login.example.com` — list both if both are real fill targets), and an unbound host is an **error, never a fallback**: the binding is what stops a misread page or a prompt-injected session from steering a credential into a lookalike form, the same way a password manager binds credentials to origins. A malformed config is a reported error, never treated as empty. First use per server binary may pop a macOS Keychain access dialog — approve it once; a `TIMEOUT` error from this tool usually means that dialog is waiting on screen.
+
+## use_saved_login: a saved login Zen did not autofill
+
+Firefox (and so Zen) autofills a saved login only on an **exact origin** match. A login saved for a sibling subdomain (saved for `auth.example.com`, the form now on `login.example.com`) is never autofilled: it is offered **only** in the browser's native autocomplete dropdown on the focused field. That dropdown is browser chrome, not DOM, so `take_snapshot`, `evaluate_script` and `screenshot_page` (tab viewport only) never see it, and WebExtensions have no password-manager API. An empty form is therefore **not** evidence of "no saved login" (2026-12-09: a login handed back to Chris that was saved all along).
+
+`use_saved_login({tabId, selector?, account?})`, all with [trusted input](limitations.md#trusted-input-opt-in) while Zen stays in front:
+
+1. Trusted click on the field: `selector`, else the visible username/email input, else the password input.
+2. If the click did not open the dropdown, a trusted ArrowDown does.
+3. A native capture of the screen region under the field (`native/zen-mcp-input capture`, `screencapture` + Vision OCR). The dropdown shows usernames and hosts, never passwords; the image is returned with the rows read from it.
+4. With `account`, the row whose username matches (case-insensitive, OCR-tolerant); without, the only username when there is exactly one. Anything else stops and returns the rows and the image so the agent can ask. Then trusted ArrowDown to the row and Enter.
+5. Verification by value **length** only (username/password filled or empty, and whether the username length matches the chosen account). No value is read back, returned or logged, and nothing is submitted.
+
+It refuses like any trusted input (screen locked, Zen not frontmost, field covered) and hands focus back to the app that was in front. The capture needs Screen Recording for the process running the MCP server (the terminal); without it the image is blank and no rows are read. Code: `server/src/saved-login.ts`; tests: `scripts/saved-login.test.mjs` (`npm run test:saved-login`).
 
 ## Credential masking: no tool returns a key
 

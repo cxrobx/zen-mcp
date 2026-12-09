@@ -39,6 +39,7 @@
     "test:screenshot-diff": "npm run build:shared && npm run build:server && node --test scripts/screenshot-diff.test.mjs",
     "test:network": "npm run build:shared && npm run build:daemon && npm run build:server && node --test scripts/network.test.mjs",
     "eval:features": "npm run build:shared && npm run build:server && node scripts/feature-benchmark.mjs",
+    "test:saved-login": "npm run build:shared && npm run build:server && node --test scripts/saved-login.test.mjs",
     "test:batch": "npm run build:shared && npm run build:daemon && npm run build:server && node --test scripts/batch.test.mjs"
   },
   "devDependencies": {

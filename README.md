@@ -75,14 +75,14 @@ claude mcp add zen-ext -s user -- node /abs/path/to/zen-mcp/server/dist/index.js
 
 ## What it does
 
-The current surface is **39 tools** (36 browser tools plus 3 local navigation-memory tools). Per-tab tools take a durable `tabId` (or a positional `pageIdx`; see [addressing tabs](docs/tools.md#addressing-tabs-tabid-vs-pageidx)).
+The current surface is **40 tools** (37 browser tools plus 3 local navigation-memory tools). Per-tab tools take a durable `tabId` (or a positional `pageIdx`; see [addressing tabs](docs/tools.md#addressing-tabs-tabid-vs-pageidx)).
 
 | Bucket | Tools |
 |---|---|
 | **Containers** | `list_containers`, `container_routes`, `set_default_container`, `new_page_in_container` |
 | **Pages** | `open_url`, `list_pages`, `new_page`, `navigate_page`, `select_page`, `close_page`, `navigate_history`, `screenshot_page` |
 | **DOM read** | `take_snapshot`, `clear_snapshot`, `resolve_uid_to_selector`, `evaluate_script`, `get_page_text`, `read_page`, `find_by_text`, `wait_for` |
-| **DOM actions** | `click_by_uid`, `hover_by_uid`, `fill_by_uid`, `fill_form_by_uid`, `drag_by_uid_to_uid`, `click`, `hover`, `fill`, `fill_secret`, `type`, `drag`, `select_option`, `press_key`, `scroll` |
+| **DOM actions** | `click_by_uid`, `hover_by_uid`, `fill_by_uid`, `fill_form_by_uid`, `drag_by_uid_to_uid`, `click`, `hover`, `fill`, `fill_secret`, `use_saved_login`, `type`, `drag`, `select_option`, `press_key`, `scroll` |
 | **Cookies/storage** | `get_cookies`, `set_cookies`, `clear_cookies`, `get_storage`, `set_storage`, `clear_storage` |
 | **Network** | `get_network_requests` (click results also list the requests a click sent) |
 | **Diagnostics** | `get_firefox_info` |
@@ -91,6 +91,7 @@ The current surface is **39 tools** (36 browser tools plus 3 local navigation-me
 - **Container routing.** A host → container table, plus per-directory defaults, decides which cookie jar a URL opens in, and `open_url` reuses the tab already open there. See [docs/container-routing.md](docs/container-routing.md).
 - **Non-disruptive by default.** Tabs open in the background and tools act on a tab by id without focusing it, so an agent can drive one container while you browse in another.
 - **`fill_secret`.** Fills a form field from a macOS Keychain secret by name, only into hosts it is bound to, so the value never enters the transcript.
+- **`use_saved_login`.** Fills a login form from Zen's own password manager when it did not autofill (a login saved for a sibling subdomain is only ever offered in the browser's dropdown). Real OS input, never returns a value. See [docs/tools.md](docs/tools.md#use_saved_login-a-saved-login-zen-did-not-autofill).
 - **Careful sites.** On signed-in social sites whose terms ban automation (X, LinkedIn, Instagram, Facebook, Threads, TikTok, Reddit by default), the first tool result of a session carries a read-only, person's-pace rule, and every later page load or scroll carries a counted reminder. Nothing is blocked. Override the list with `~/.config/zen-mcp/careful-hosts.json` (`{"domains": [...]}`, replaces the defaults); `ZEN_MCP_CAREFUL_HOSTS=0` turns it off.
 - **Navigation memory.** Learns privacy-minimized structural notes about sites it has driven and injects them as advisory hints. See [docs/nav-memory.md](docs/nav-memory.md).
 

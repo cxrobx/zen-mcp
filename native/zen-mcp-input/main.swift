@@ -11,6 +11,14 @@
 //   zen-mcp-input key --key <name> [--mods cmd,shift,alt,ctrl]
 //                     --expect-bundle <bundle id> [--restore-pid <pid>]
 //       -> {"ok":true,...} or {"ok":false,"reason":...}; exit 0 either way, 2 on bad usage
+//   zen-mcp-input capture --x --y --w --h <css px> --dpr <dpr> --out <png> --expect-bundle <id>
+//       -> {"ok":true,"lines":[{"text","top","left"}]}: a screen capture of that region (the
+//          browser's own popups, such as the saved-login dropdown, are not in any tab capture)
+//          plus Vision OCR lines, top/left as 0..1 fractions of the image. Runs as the calling
+//          process's child, so Screen Recording is whatever the caller already has.
+//   zen-mcp-input restore --pid <pid>
+//       -> {"ok":true,"restoredFocus":bool}: re-activate the app that was in front before a
+//          multi-step trusted sequence (use_saved_login) brought Zen forward.
 //
 // x/y are the page's screen coordinates in CSS px (mozInnerScreenX + clientX). macOS events
 // are in points: points = css * dpr / backingScale of the screen the point is on.
@@ -28,6 +36,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import Vision
 
 func emit(_ obj: [String: Any]) {
     let data = try! JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
@@ -93,6 +102,70 @@ func screenLocked() -> Bool {
 if command == "front" {
     let app = frontmost()
     emit(["bundleId": app?.bundleIdentifier ?? "", "pid": Int(app?.processIdentifier ?? 0), "locked": screenLocked()])
+    exit(0)
+}
+
+// CSS px (screen) -> points, on the screen that contains the point. Same rule as click.
+func cssToPoints(_ x: Double, _ y: Double, _ dpr: Double) -> (CGPoint, Double)? {
+    let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+    for screen in NSScreen.screens {
+        let s = Double(screen.backingScaleFactor)
+        let p = CGPoint(x: x * dpr / s, y: y * dpr / s)
+        let f = screen.frame
+        let topLeft = CGRect(x: f.minX, y: primaryHeight - f.maxY, width: f.width, height: f.height)
+        if topLeft.contains(p) { return (p, s) }
+    }
+    return nil
+}
+
+if command == "restore" {
+    guard let rp = args["pid"], let pid = Int32(rp), pid > 0, let app = NSRunningApplication(processIdentifier: pid) else {
+        emit(["ok": true, "restoredFocus": false]); exit(0)
+    }
+    emit(["ok": true, "restoredFocus": app.activate()])
+    exit(0)
+}
+
+if command == "capture" {
+    if screenLocked() { refuse("screen_locked") }
+    guard let xs = args["x"], let ys = args["y"], let ws = args["w"], let hs = args["h"],
+          let x = Double(xs), let y = Double(ys), let w = Double(ws), let h = Double(hs),
+          let dpr = Double(args["dpr"] ?? ""), dpr > 0, let out = args["out"], let expect = args["expect-bundle"] else {
+        FileHandle.standardError.write("capture needs --x --y --w --h --dpr --out --expect-bundle\n".data(using: .utf8)!)
+        exit(2)
+    }
+    // The browser's popups close when it loses focus, so a capture with another app in front
+    // would show nothing useful.
+    guard let front = frontmost(), front.bundleIdentifier == expect else {
+        refuse("wrong_frontmost_app", ["frontmost": frontmost()?.bundleIdentifier ?? ""])
+    }
+    guard let (origin, scale) = cssToPoints(x, y, dpr) else { refuse("point_offscreen", ["x": x, "y": y]) }
+    let pw = w * dpr / scale, ph = h * dpr / scale
+    let region = "\(Int(origin.x)),\(Int(origin.y)),\(Int(pw.rounded())),\(Int(ph.rounded()))"
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    proc.arguments = ["-x", "-t", "png", "-R", region, out]
+    do { try proc.run() } catch { refuse("screencapture_failed", ["error": "\(error)"]) }
+    proc.waitUntilExit()
+    guard proc.terminationStatus == 0, let img = NSImage(contentsOfFile: out),
+          let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+        refuse("screencapture_failed", ["status": Int(proc.terminationStatus)])
+    }
+    let req = VNRecognizeTextRequest()
+    req.recognitionLevel = .accurate
+    req.usesLanguageCorrection = false
+    var lines: [[String: Any]] = []
+    do {
+        try VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
+        for o in req.results ?? [] {
+            guard let t = o.topCandidates(1).first else { continue }
+            let b = o.boundingBox // normalized, bottom-left origin
+            lines.append(["text": t.string, "top": Double(1 - b.maxY), "left": Double(b.minX)])
+        }
+    } catch {
+        refuse("ocr_failed", ["error": "\(error)"])
+    }
+    emit(["ok": true, "region": region, "lines": lines])
     exit(0)
 }
 

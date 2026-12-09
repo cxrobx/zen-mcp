@@ -51,6 +51,7 @@ import { continueCursor, withResponseBudget } from "./response-budget.js";
 import { autofillPendingHint } from "./autofill-hint.js";
 import { parseLocator } from "./locator.js";
 import { type TrustedClickResult, trustedClick, trustedKey, xpathLiteral } from "./trusted.js";
+import { useSavedLogin } from "./saved-login.js";
 import {
   GOAL_DEFAULT_MAX_STEPS,
   GOAL_DEFAULT_MIN_CONFIDENCE,
@@ -2420,6 +2421,32 @@ export function registerTools(
           `selected "${r.label ?? ""}" (value="${r.value ?? ""}") in ${selector}`,
           { tabId: page.tabId, feedback: r.feedback },
         );
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "use_saved_login",
+    {
+      title: "Use a saved login",
+      description:
+        "Fill a login form from Zen's password manager when it did not autofill. Firefox autofills only an exact-origin match: a login saved for a sibling subdomain (saved for auth.example.com, form on login.example.com) is offered ONLY in the browser's native dropdown on the focused field, which no snapshot, evaluate_script or screenshot_page can see. Run this before ever telling Chris there is no saved login. It trusted-clicks the field (selector, else the visible username/email input, else the password input), opens the dropdown (ArrowDown if the click did not), screen-captures and OCRs it (usernames and hosts only, never passwords), then picks the row for `account`, or the only username when there is exactly one, with trusted ArrowDown + Enter. With several usernames and no account it stops and returns the rows and the image to ask. It verifies by field LENGTH only, never returns a value, never submits. Same costs and refusals as trusted click (brings Zen forward, refuses on a locked screen or when Zen is not frontmost) and hands focus back.",
+      inputSchema: {
+        ...targetShape(),
+        selector: z.string().optional().describe("Locator of the field to open the dropdown on. Default: the visible username/email input, else the password input."),
+        account: z.string().optional().describe("Username (as shown in the dropdown) to choose. Omit to take the only one, or to see the rows."),
+      },
+    },
+    async ({ pageIdx, tabId, expectTabSet, selector, account }) => {
+      try {
+        const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
+        const r = await useSavedLogin(daemon, page.tabId, {
+          ...(selector ? { selector: toLocator(selector) } : {}),
+          ...(account ? { account } : {}),
+        });
+        return r.image ? okWithImage(r.text, r.image, "image/png") : ok(r.text);
       } catch (err) {
         return fail(err);
       }
