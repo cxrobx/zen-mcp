@@ -526,9 +526,9 @@ body:not(:has(.lvl-radio:checked)) .eli14 { display: block; }
 <div class="wrap">
 
   <header class="doc-header">
-    <p class="eyebrow">November 12, 2026</p>
+    <p class="eyebrow">December 17, 2026</p>
     <h1>Jev in zen-mcp</h1>
-    <p class="subtitle">How navigate_goal was built</p>
+    <p class="subtitle">How the former goal tool was built</p>
   </header>
 
   <!-- Explanation-level switch. HOUSE CONVENTION: this control is ALWAYS HORIZONTAL —
@@ -618,12 +618,15 @@ the containment posture, thresholds set by the cost of being wrong, and
 the measurements. Those are examples of rules that travel — the vault
 note is where the travelling is recorded.</p>
 <h2 id="what-jev-is">What Jev is</h2>
-<p>TypeSafe's System One model. Jev 1.14 shipped 2026-10-14, and
-<code>jev-latest</code> points to it. You send <strong>state</strong>
-(text or JSON) and named <strong>questions</strong>, and each comes back
-as a typed answer with probabilities. The request limit is 64k tokens,
-including at most 32k per question. Images and Box are experimental
-behind the <code>TypeSafe-Danger-Zone-Images</code> header:</p>
+<p>TypeSafe's System One model. This code pins <code>jev-1.16.0</code>
+(2026-12-17), TypeSafe's first LTSafe model, supported through at least
+2028-12-16; <code>jev-latest</code> still points to 1.14 and moves
+without notice, so it is never used here. You send
+<strong>state</strong> (text or JSON) and named
+<strong>questions</strong>, and each comes back as a typed answer with
+probabilities. The request limit is 64k tokens, including at most 32k
+per question. Images and Box are experimental behind the
+<code>TypeSafe-Danger-Zone-Images</code> header:</p>
 <table>
 <thead>
 <tr>
@@ -1360,7 +1363,7 @@ work with
 
   <footer class="doc-footer">
     <span>Jev in zen-mcp</span>
-    <span>November 12, 2026</span>
+    <span>December 17, 2026</span>
   </footer>
 
 </div>

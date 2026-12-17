@@ -19,7 +19,7 @@ import { ZenToolError } from "./errors.js";
  */
 
 export const JEV_KEY_NAME = "TYPESAFE_API_KEY";
-export const JEV_MODEL = "jev-latest";
+export const JEV_MODEL = "jev-1.16.0";
 const DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
 const DEFAULT_TIMEOUT_MS = 15_000;
 const RETRY_DELAY_MS = 600;

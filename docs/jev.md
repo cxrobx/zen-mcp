@@ -22,7 +22,7 @@ examples of rules that travel — the vault note is where the travelling is reco
 
 ## What Jev is
 
-TypeSafe's System One model. Jev 1.14 shipped 2026-10-14, and `jev-latest` points to it. You send **state** (text or JSON) and named **questions**, and each comes back as a typed answer with probabilities. The request limit is 64k tokens, including at most 32k per question. Images and Box are experimental behind the `TypeSafe-Danger-Zone-Images` header:
+TypeSafe's System One model. This code pins `jev-1.16.0` (2026-12-17), TypeSafe's first LTSafe model, supported through at least 2028-12-16; `jev-latest` still points to 1.14 and moves without notice, so it is never used here. You send **state** (text or JSON) and named **questions**, and each comes back as a typed answer with probabilities. The request limit is 64k tokens, including at most 32k per question. Images and Box are experimental behind the `TypeSafe-Danger-Zone-Images` header:
 
 | Primitive | Returns | Use it for |
 |---|---|---|
