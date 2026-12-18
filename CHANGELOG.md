@@ -1,5 +1,25 @@
 # Changelog
 
+## evaluate_script: a login check on a background tab foregrounds it (2026-12-18, server only)
+
+- Firefox never autofills a login form in a background tab: `LoginManagerChild` queues every
+  login-form event in `#handleEventOnceReady` until `document.visibilityState` is `"visible"`.
+  `open_url` opens tabs in the background by default, so a password field there stays empty
+  however long an agent waits, and fills the moment the tab is selected.
+- A login check (`evaluate_script` code mentioning `password`, `:autofill` or `autocomplete`) is
+  now reviewed by zen-mcp itself instead of by the shape of the agent's result: it probes the page
+  (password-field count, filled count and visibility; counts and booleans only, never a value).
+  On a hidden tab with an empty password field it selects the tab (Zen comes forward), waits up
+  to 4 s for the fill, re-runs the agent's script and says what happened: filled (submit it),
+  still hidden (locked screen: not evidence of no saved login), or visible and still empty (the
+  existing wait / `use_saved_login` hint). A visible tab keeps the old hint; a filled field stays
+  silent. The shape-based fallback now also reads a `JSON.stringify(...)` result.
+- Why: on 2026-12-18 an agent checked a Google sign-in in a background tab twice, found it empty,
+  and told the user to type the password; it filled as soon as the tab was selected. The old hint
+  did not fire because the check returned a JSON string with no `type` key. The same
+  background-tab miss shows in sessions back to 2026-12-01.
+- Test: `npm run test:autofill-hint` (pure).
+
 ## evaluate_script: an empty password field is not "no saved login" (2026-12-02, server only)
 
 - When `evaluate_script` code looks at login fields (`password`, `:autofill`, `autocomplete`) and

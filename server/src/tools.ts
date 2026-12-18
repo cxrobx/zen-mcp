@@ -48,7 +48,7 @@ import {
 import { ZenToolError } from "./errors.js";
 import { type FeedbackOptions, feedbackLine, truncateOneLine } from "./feedback.js";
 import { continueCursor, withResponseBudget } from "./response-budget.js";
-import { autofillPendingHint } from "./autofill-hint.js";
+import { LOGIN_STATE_PROBE, parseLoginState, reviewLoginCheck } from "./autofill-hint.js";
 import { parseLocator } from "./locator.js";
 import { type TrustedClickResult, trustedClick, trustedKey, xpathLiteral } from "./trusted.js";
 import { useSavedLogin } from "./saved-login.js";
@@ -1651,7 +1651,7 @@ export function registerTools(
     {
       title: "Evaluate script",
       description:
-        "Run JavaScript in the page's MAIN world. The provided string is the function body; return a JSON-serializable value with `return ...`. Cannot return DOM nodes or non-serializable objects. It runs SYNCHRONOUSLY (a CSP-safe ES5 interpreter): `await` and `async` are refused before anything runs, and a returned Promise is never awaited. To wait for the page, use wait_for, or call evaluate_script again.",
+        "Run JavaScript in the page's MAIN world. The provided string is the function body; return a JSON-serializable value with `return ...`. Cannot return DOM nodes or non-serializable objects. It runs SYNCHRONOUSLY (a CSP-safe ES5 interpreter): `await` and `async` are refused before anything runs, and a returned Promise is never awaited. To wait for the page, use wait_for, or call evaluate_script again. A login check (code mentioning password, :autofill or autocomplete) is reviewed by zen-mcp itself: Firefox never autofills a background tab, so when the tab is hidden and its password field empty, this brings the tab to the front (as select_page does), waits up to 4 s for the fill and re-runs the script, saying so in a note.",
       inputSchema: {
         ...targetShape(),
         code: z.string().describe("Function body. Use `return` to send a value back."),
@@ -1677,13 +1677,30 @@ export function registerTools(
           tabId: page.tabId,
           code,
         });
+        // A login check on a background tab: Firefox never autofills a hidden tab, so this may
+        // foreground the tab and re-run the script (server/src/autofill-hint.ts).
+        const reviewed = await reviewLoginCheck(code, r.result, {
+          tabId: page.tabId,
+          probe: async () =>
+            parseLoginState(
+              (await daemon.call<EvaluateScriptResult>(Methods.DomEvaluate, { tabId: page.tabId, code: LOGIN_STATE_PROBE }))
+                .result,
+            ),
+          foreground: async () => {
+            await daemon.call(Methods.PagesSelect, { tabId: page.tabId });
+          },
+          rerun: async () =>
+            (await daemon.call<EvaluateScriptResult>(Methods.DomEvaluate, { tabId: page.tabId, code })).result,
+          sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        });
+        const result = reviewed.result;
         const text =
-          r.result === undefined
+          result === undefined
             ? "(undefined)"
-            : typeof r.result === "string"
-              ? r.result
-              : JSON.stringify(r.result, null, 2);
-        const hint = autofillPendingHint(code, r.result);
+            : typeof result === "string"
+              ? result
+              : JSON.stringify(result, null, 2);
+        const hint = reviewed.note;
         return ok(withResponseBudget(text, maxBytes).text + (hint ? `\n${hint}` : ""));
       } catch (err) {
         return fail(err);
