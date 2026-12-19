@@ -378,6 +378,9 @@ export interface TrustedPointResult {
   screenX?: number;
   screenY?: number;
   devicePixelRatio?: number;
+  /** With an x/y point (extension 0.0.31+): the viewport size in CSS pixels. */
+  viewportWidth?: number;
+  viewportHeight?: number;
   matchedTag?: string;
   /** Whether the tab is active and its window focused, read by the extension. */
   tabActive?: boolean;

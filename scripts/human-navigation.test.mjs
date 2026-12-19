@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -111,6 +111,13 @@ test("navigation tools over MCP and the daemon", { timeout: 20000 }, async t => 
   const base = "https://example.com/";
   const pages = [{ tabId: 1, windowId: 1, index: 0, url: base, title: "Example", active: true,
     cookieStoreId: store, containerName: "Example" }];
+  // A tab in another Zen workspace: listed only with includeHidden, and never to be selected.
+  const hiddenTab = { tabId: 90, windowId: 1, index: 0, url: base + "elsewhere-space", title: "Hidden",
+    active: false, cookieStoreId: store, containerName: "Example", inActiveWorkspace: false };
+  const containers = [{ cookieStoreId: store, name: "Example", color: "blue", icon: "circle" },
+    { cookieStoreId: "firefox-container-9", name: "Routed", color: "red", icon: "circle" }];
+  const routeFile = join(dir, "containers.json");
+  await writeFile(routeFile, JSON.stringify({ routes: { Routed: ["routed.example"] } }));
   let nextId = 2;
   const stacks = new Map([[1, [base]]]);
   ws.on("message", data => {
@@ -119,7 +126,9 @@ test("navigation tools over MCP and the daemon", { timeout: 20000 }, async t => 
     calls.push({ method, ...params });
     const page = pages.find(p => p.tabId === params?.tabId);
     let result = { tabId: params?.tabId };
-    if (method === "pages.list") result = { pages };
+    if (method === "pages.list") result = { pages: params?.includeHidden ? [...pages, hiddenTab] : pages };
+    if (method === "pages.get") result = { page: pages.find(p => p.tabId === params.tabId) ?? null };
+    if (method === "containers.list") result = { containers };
     if (method === "pages.new") {
       result = { ...pages[0], ...params, active: !!params.active, tabId: nextId++, index: pages.length };
       pages.push(result);
@@ -141,13 +150,14 @@ test("navigation tools over MCP and the daemon", { timeout: 20000 }, async t => 
       stacks.get(page.tabId).push(page.url);
       result.feedback = { url: page.url, title: "Clicked", navigated: true };
     }
-    if (method === "dom.resolveLink") result.href = base + (params.uid ? "uid" : "article?token=private-value");
+    if (method === "dom.resolveLink") result.href = params.locator?.selector === "#routed" ? "https://routed.example/x"
+      : base + (params.uid ? "uid" : "article?token=private-value");
     ws.send(JSON.stringify({ type: "response", id, result }));
   });
   client = new Client({ name: "navigation-test", version: "1" });
   await client.connect(new StdioClientTransport({
     command: process.execPath, args: ["server/dist/index.js", ...args],
-    env: { ZEN_MCP_NAV_MEMORY: "0" },
+    env: { ZEN_MCP_NAV_MEMORY: "0", ZEN_MCP_ROUTES: routeFile },
   }));
   const call = async (name, args, error = false) => {
     const r = await client.callTool({ name, arguments: args });
@@ -156,7 +166,7 @@ test("navigation tools over MCP and the daemon", { timeout: 20000 }, async t => 
   };
   const target = { tabId: 1 };
   const navigate = path => call("navigate_page", { ...target, url: base + path });
-  const revisit = args => call("revisit_page", args);
+  const revisit = (args, error) => call("revisit_page", args, error);
   await call("click", { ...target, selector: "#next" });
   assert.match(await revisit({ list: true }), /interaction.*clicked/);
   assert.match(await revisit({ ...target, mode: "back" }), /back steps=1.*example.com/);
@@ -194,4 +204,26 @@ test("navigation tools over MCP and the daemon", { timeout: 20000 }, async t => 
   assert.match(await revisit({ ...target, mode: "reopen", url: "/uid", inCurrentTab: true }), /reopened tabId=1/);
   assert.equal(pages[0].url, base + "uid");
   assert.match(await call("revisit_page", { url: "missing" }, true), /NOT_FOUND/);
+
+  // A host rule decides the jar for a link, even from a tab in another container.
+  assert.match(await open({ selector: "#routed" }), /Routed/);
+  assert.equal(calls.findLast(c => c.method === "pages.new").cookieStoreId, "firefox-container-9");
+
+  // Tab mode never reaches into another workspace, and active:false never selects a tab.
+  assert.match(await revisit({ ...target, mode: "tab", url: "elsewhere-space" }, true), /No matching open tab/);
+  assert.ok(!calls.some(c => c.method === "pages.select" && c.tabId === 90));
+  assert.match(await revisit({ ...target, mode: "tab", active: false }, true), /active: false/);
+  calls.length = 0;
+  assert.match(await revisit({ ...target, mode: "auto", url: "article", active: false }), /reopened/);
+  assert.ok(!calls.some(c => c.method === "pages.select"));
+  assert.equal(calls.findLast(c => c.method === "pages.new").active, false);
+
+  // History made outside the tools: recorded step counts are not trusted.
+  await navigate("p"); await navigate("q");
+  pages[0].url = base + "typed-by-hand";
+  stacks.get(1).push(pages[0].url);
+  assert.match(await revisit({ ...target, mode: "back", url: "/p" }, true), /navigated outside/);
+  calls.length = 0;
+  assert.doesNotMatch(await revisit({ ...target, mode: "auto", url: "/p" }), /back steps/);
+  assert.ok(!calls.some(c => c.method === "pages.navigateHistory"));
 });

@@ -79,6 +79,12 @@ export class SessionNavTracker {
     this.stacks.delete(tabId);
   }
 
+  /** Where the tracker believes this tab is, or undefined for a tab it never saw. */
+  currentEntry(tabId: number): SessionVisit | undefined {
+    const stack = this.stacks.get(tabId);
+    return stack?.entries[stack.index];
+  }
+
   stepsBackTo(tabId: number, url?: string) {
     const stack = this.stacks.get(tabId);
     if (stack) {

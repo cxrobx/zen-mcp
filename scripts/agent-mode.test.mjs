@@ -146,7 +146,7 @@ if (args.includes("--verify")) {
   if (fs.readFileSync(0, "utf8").trim() !== "ok") process.exit(1);
 }
 if (args[0] === "type") fs.readFileSync(0);
-console.log(JSON.stringify(args[0] === "front" ? ${JSON.stringify(front)} : { ok: true }));
+console.log(JSON.stringify(args[0] === "front" ? ${JSON.stringify(front)} : args[0] === "cursor" ? { x: 10, y: 20 } : { ok: true }));
 `, { mode: 0o700 });
   process.env.ZEN_MCP_SECRETS = join(dir, "bindings.json");
   await writeFile(process.env.ZEN_MCP_SECRETS, JSON.stringify({ secrets: { TEST_FIELD: ["x.com"] } }));

@@ -15,7 +15,7 @@ import { WebSocket } from "ws";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "..");
-const PORT = 18768;
+const PORT = 18775;
 
 const TABS = [
   page({ tabId: 101, index: 0, url: "https://example.com/a", title: "A", active: true }),

@@ -84,7 +84,7 @@ test("MAIN hover selection honors cancellation, focus, coverage, new tabs and UI
 test("hovers and peeks route synthetic and trusted input over MCP and the daemon", { timeout: 20000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "zen-hover-"));
   const tokenFile = join(dir, "auth.token");
-  const port = "18869";
+  const port = "18874";
   const args = ["--port", port, "--token-file", tokenFile];
   const daemon = spawn(process.execPath, ["daemon/dist/index.js", ...args, "--nav-db", join(dir, "nav")]);
   let ws, client;

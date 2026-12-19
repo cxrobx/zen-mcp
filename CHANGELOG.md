@@ -1,5 +1,26 @@
 # Changelog
 
+## Review follow-ups: routing, history, scroll and cursor fixes (2026-12-18, server only)
+
+- `open_link_in_tab` follows the host→container table: a routed host or a console claim
+  decides the jar (a claim with no match fails loudly), and only an unrouted link inherits the
+  source tab's container. It used to open every link in the source tab's jar.
+- `revisit_page`: `tab` mode only selects tabs in the active workspace (it used to switch your
+  Zen space), and `active: false` skips selecting a tab. `back` uses recorded steps only while
+  the tab is where zen-mcp last saw it; after navigation outside the tools a URL target is
+  refused instead of going back the wrong number of steps, and a landing that differs from the
+  recorded entry is reported.
+- `navigate_history` with `steps` waits for each hop to commit before the next.
+- Human and trusted `scroll` to an element finish with a scroll-into-view, so a target inside a
+  nested scroller is reached instead of reported done while still hidden.
+- Trusted scroll seeds its wheel position from `humanOptions.seed`, and reads viewport geometry
+  through `dom.trustedPoint` (isolated world from extension 0.0.31; older ones fall back).
+- A `keepCursor` path starts from the helper's cursor reading in the destination display's
+  scale, so the pointer no longer jumps between displays with different backing scales.
+- The careful-site notice no longer calls paced input "human-like interaction": it sets a
+  person's pace, and events stay `isTrusted=false`.
+- Tests: `human-hover` and `batch` no longer share ports with other suites.
+
 ## Human mode: typing re-checks focus, and no call runs past 60 s (2026-12-18, server only)
 
 - Trusted typing is sent in chunks of about 1.5 s. Before each chunk after the first it checks

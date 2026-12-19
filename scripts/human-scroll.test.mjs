@@ -120,7 +120,7 @@ test("MCP measures once, runs bursts through daemon, and stops at edges", { time
       calls.push(params);
       if (params.ticks) y = Math.min(limit, y + params.ticks.reduce((n, tick) => n + tick.dy, 0));
       result = { tabId: 123, x: 0, y, atTop: y === 0, atBottom: y === limit, atLeft: true, atRight: true,
-        ...(params.measureOnly && { targetDelta: { dx: 0, dy: params.pages * 800 } }) };
+        ...(params.measureOnly && { targetDelta: { dx: 0, dy: (params.pages ?? 1) * 800 } }) };
     }
     ws.send(JSON.stringify({ type: "response", id, result }));
   });
@@ -148,4 +148,9 @@ test("MCP measures once, runs bursts through daemon, and stops at edges", { time
   limit = 10;
   assert.match(await call(opts), /atBottom=true .*bursts=1 pauses=0 backtracks=0/);
   assert.equal(calls.length, 2);
+  // An element target ends with a plain scroll-into-view, which also reaches nested scrollers.
+  y = 0;
+  limit = 3000;
+  await call({ ...opts, pages: undefined, uid: "1_4" });
+  assert.deepEqual(calls.at(-1), { tabId: 123, uid: "1_4" });
 });

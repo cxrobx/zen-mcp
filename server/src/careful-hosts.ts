@@ -106,7 +106,7 @@ function fullNotice(domain: string, source: string): string {
     "• Read only. Never like, follow, reply, post, repost, DM, vote or change a setting.",
     "• Preserve the user's tabs. For visible text on non-sensitive pages use screenshot_page with ocr=true. Avoid incidental clicks, selection and clipboard changes.",
     "• A person's pace and volume: a few searches or pages, no scroll loops to load more, no repeated or scheduled runs.",
-    "• Human-like interaction (curved mouse movement, varied clicks, hover dwell, typo-corrected typing, variable scrolling with backtrack, paced navigation) is ON by default here (pass human=false to override). Use reading_pause on loaded content before proceeding.",
+    "• Paced input (curved mouse paths, varied clicks, hover dwell, typo-corrected typing, variable scrolling, paced navigation) is on by default here; pass human=false to turn it off. It sets a person's pace, not a person's fingerprint: synthetic events stay isTrusted=false, so never count on it to pass as human. Use reading_pause on loaded content before proceeding.",
     "• If the site shows a rate limit, a captcha, \"this request looks like it might be automated\" or a locked-account page, stop and tell the user. Do not retry or work around it.",
     `(Careful-site list: ${source}.)`,
   ].join("\n");

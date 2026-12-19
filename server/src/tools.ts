@@ -1595,13 +1595,33 @@ export function registerTools(
   });
   const navTiming = { human: z.boolean().optional(), humanOptions: pauseOptions.optional() };
 
+  async function tabUrl(tabId: number): Promise<string | undefined> {
+    try {
+      return (await daemon.call<GetPageResult>(Methods.PagesGet, { tabId })).page?.url;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function waitForUrlChange(tabId: number, from: string, timeoutMs: number) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await sleep(100);
+      const url = await tabUrl(tabId);
+      if (url === undefined || url !== from) return;
+    }
+  }
+
   async function moveHistory(page: PageInfo, direction: NavigateHistoryDirection, steps: number,
     human?: boolean, options?: HumanNavOptions) {
     noteSelection(page);
     for (let i = 0; i < steps; i++) {
       if (human && i) await sleep(planNavPause({ ...options, seed: options?.seed === undefined ? undefined : options.seed + i - 1 }));
+      const from = i < steps - 1 ? await tabUrl(page.tabId) : undefined;
       await daemon.call(Methods.PagesNavigateHistory, { tabId: page.tabId, direction });
       pendingUrls.delete(page.tabId);
+      // Back-to-back history calls can coalesce into one move; let each hop commit first.
+      if (from !== undefined) await waitForUrlChange(page.tabId, from, 3000);
       if (i < steps - 1) sessionNav.recordHistoryMove(page.tabId, direction, 1);
     }
     const current = (await listPages(daemon, !isVisible(page))).find(p => p.tabId === page.tabId);
@@ -1638,7 +1658,7 @@ export function registerTools(
     "open_link_in_tab",
     {
       title: "Open link in a new tab",
-      description: "Resolve a locator or snapshot UID without clicking. Optionally hover first. Opens in the source container and in the background unless overridden.",
+      description: "Resolve a locator or snapshot UID without clicking. Optionally hover first. Opens in the background unless overridden, in the container a host rule names, else the source tab's container.",
       inputSchema: {
         ...targetShape(), selector: z.string().min(1).optional(), uid: z.string().min(1).optional(),
         active: z.boolean().optional(), container: z.string().min(1).optional(), human: z.boolean().optional(),
@@ -1660,7 +1680,10 @@ export function registerTools(
         // MAIN-world results are page-controlled.
         if (typeof href !== "string" || !/^https?:\/\//i.test(href) || !URL.canParse(href))
           throw new ZenToolError("BAD_INPUT", "link must have an HTTP(S) href");
-        const decision = container || !page.cookieStoreId ? await decideContainer(href, container) : undefined;
+        // A host rule or console claim decides the jar, as everywhere else (route beats scope).
+        // Only an unrouted link inherits the source tab's container, instead of the session default.
+        const routed = !!matchContainerRoute(routes, href) || !!unmatchedConsoleClaim(routes, href);
+        const decision = container || routed || !page.cookieStoreId ? await decideContainer(href, container) : undefined;
         const store = decision ? decision.container?.cookieStoreId : page.cookieStoreId;
         active = await agentMode.resolveTabActive({ url: href, nav, explicitActive: active });
         if (useHuman && active) await sleep(planNavPause({ minMs, maxMs, seed: hover.seed }));
@@ -1693,18 +1716,31 @@ export function registerTools(
         const page = tabId !== undefined || pageIdx !== undefined || expectTabSet !== undefined
           ? await resolveTarget(daemon, { pageIdx, tabId, expectTabSet }) : undefined;
         if (list) return ok(sessionNav.formatHistory({ tabId: page?.tabId, limit }));
-        const back = page && sessionNav.stepsBackTo(page.tabId, url);
+        // The tracker only sees navigations made through these tools. If the tab is not where the
+        // tracker thinks, its step counts would land on the wrong page, so they are not used.
+        const tracked = page && sessionNav.currentEntry(page.tabId);
+        const inSync = !!tracked && canonicalUrl(tracked.url) === canonicalUrl(effectivePageUrl(page!));
+        const back = page && inSync ? sessionNav.stepsBackTo(page.tabId, url) : null;
         if (mode === "back" || (mode === "auto" && back)) {
           if (!page) throw new ZenToolError("BAD_INPUT", "back requires tabId or pageIdx");
-          if (!back && url) throw new ZenToolError("NOT_FOUND", "No matching entry in this tab's back history");
+          if (!back && url) throw new ZenToolError("NOT_FOUND", tracked && !inSync
+            ? "This tab navigated outside zen-mcp's tools, so its recorded back history no longer matches. Nothing was done."
+            : "No matching entry in this tab's back history",
+            tracked && !inSync ? "Use navigate_history to step back one page at a time, or revisit_page with mode \"reopen\"." : undefined);
           const steps = back?.steps ?? 1;
           const useHuman = autoHuman(human, effectivePageUrl(page));
           const destination = await moveHistory(page, "back", steps, useHuman, humanOptions) ?? back?.entry.url;
-          return withNavMeta(ok(`tabId=${page.tabId} back steps=${steps}${destination ? " -> " + redactUrl(destination) : ""}`),
+          const missed = back && destination && canonicalUrl(destination) !== canonicalUrl(back.entry.url)
+            ? `\nnote: expected ${redactUrl(back.entry.url)} but the tab shows ${redactUrl(destination)}; its history differed from what was recorded.` : "";
+          return withNavMeta(ok(`tabId=${page.tabId} back steps=${steps}${destination ? " -> " + redactUrl(destination) : ""}${missed}`),
             { url: destination ?? page.url, navigated: true });
         }
-        if (mode === "tab" || mode === "auto") {
-          const pages = await listPages(daemon, true);
+        // Switching to an open tab brings it forward, so an explicit active:false skips it.
+        if ((mode === "tab" || mode === "auto") && active === false) {
+          if (mode === "tab") throw new ZenToolError("BAD_INPUT", "mode \"tab\" selects a tab, which brings it forward; it can't honor active: false", "Use mode \"reopen\" to open the visit in a background tab.");
+        } else if (mode === "tab" || mode === "auto") {
+          // Active workspace only: selecting a tab in another workspace switches the user's space.
+          const pages = await listPages(daemon, false);
           const current = page?.tabId ?? pages.find(p => p.active)?.tabId;
           const previous = sessionNav.previousTabId(current);
           const target = url ? pages.find(p => p.tabId !== page?.tabId && effectivePageUrl(p).toLowerCase().includes(url.toLowerCase()))
@@ -3050,6 +3086,9 @@ export function registerTools(
             if (step.isBacktrack) backtracks++;
             if (!step.isBacktrack && ((step.dy > 0 && r.atBottom) || (step.dy < 0 && r.atTop))) break;
           }
+          // Bursts scroll the window; an element inside a nested scroller may still be out of view.
+          if (params.uid || params.locator)
+            r = await daemon.call<ScrollResult>(Methods.DomScroll, { tabId: page.tabId, uid: params.uid, locator: params.locator, timeoutMs });
           return ok(
             `scroll tabId=${r.tabId} x=${Math.round(r.x)} y=${Math.round(r.y)} atTop=${r.atTop} atBottom=${r.atBottom} ` +
             `atLeft=${r.atLeft} atRight=${r.atRight} human bursts=${bursts} pauses=${pauses} backtracks=${backtracks}` + noteLine(note),

@@ -117,14 +117,15 @@ console.log(JSON.stringify(args[0] === "front"
         assert.deepEqual(tracker.lastAgentCursor, flags.keepCursor ? { x: 200, y: 160 } : null);
         assert.equal(tracker.expectZenFront, !!flags.keepFront);
         if (!["move", "click", "hover"].includes(name)) return;
-        assert.equal(calls.some(([cmd]) => cmd === "cursor"), !flags.keepCursor);
+        assert.ok(calls.some(([cmd]) => cmd === "cursor"));
         const arg = k => pointer[pointer.indexOf(k) + 1];
         const path = name === "click" ? arg("--path").split(";").map(step => {
           const [x, y, delayMs] = step.split(",").map(Number);
           return { x, y, delayMs };
         }) : JSON.parse(arg("--path-json"));
         const { x, y } = path.at(-1);
-        const from = flags.keepCursor ? { x: 128, y: 192 } : { x: 10, y: 20 };
+        // The helper's cursor reply is already in destination CSS pixels, even with keepCursor.
+        const from = { x: 10, y: 20 };
         assert.deepEqual(path, planMousePath(from, { x, y }, human));
       });
     }

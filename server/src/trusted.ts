@@ -16,7 +16,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
-  planHumanScroll, scrollPlanDurationMs, splitTypingChunks, HUMAN_MAX_CALL_MS, type HumanScrollOptions, type ScrollParams, type ScrollResult, type ScrollStep,
+  planHumanScroll, createRng, scrollPlanDurationMs, splitTypingChunks, HUMAN_MAX_CALL_MS, type HumanScrollOptions, type ScrollParams, type ScrollResult, type ScrollStep,
   type GetPageResult,
   type LocatorSpec,
   Methods,
@@ -173,11 +173,10 @@ function noteAction(opts: TrustedContinuity, fired: Record<string, unknown>) {
   });
 }
 
-async function pathStart(front: FrontState, point: Point, dpr: number, keepCursor?: boolean): Promise<Point> {
-  if (keepCursor && front.cursor && front.cursorScale) {
-    const scale = front.cursorScale / dpr;
-    return { x: front.cursor.x * scale, y: front.cursor.y * scale };
-  }
+// Always ask the helper: it converts the cursor with the DESTINATION display's scale, the same
+// one it uses for every waypoint. Scaling by the cursor display's own factor (the old keepCursor
+// shortcut) made the pointer jump when the two displays' backing scales differ.
+async function pathStart(point: Point, dpr: number): Promise<Point> {
   const cursor = cursorPoint(await runHelper(["cursor", "--x", String(point.x), "--y", String(point.y),
     "--dpr", String(dpr)]));
   if (!cursor) throw new ZenToolError("STALE", "Could not determine cursor position on screen");
@@ -311,6 +310,21 @@ function smoothScroll(dx: number, dy: number): ScrollStep[] {
   return [{ kind: "burst", dx, dy, ticks }];
 }
 
+/**
+ * The tab's viewport in screen points. Read through dom.trustedPoint, which extension 0.0.31+
+ * runs in the isolated world, so the page can't steer where the wheel lands; an older
+ * extension falls back to a page-world read.
+ */
+async function viewportGeometry(daemon: DaemonClient, tabId: number) {
+  const p = await daemon.call<TrustedPointResult>(Methods.DomTrustedPoint, { tabId, x: 0, y: 0, activate: false, scroll: false });
+  if (p.ok && p.viewportWidth !== undefined && p.viewportHeight !== undefined &&
+      p.screenX !== undefined && p.screenY !== undefined && p.devicePixelRatio !== undefined)
+    return { sx: p.screenX, sy: p.screenY, w: p.viewportWidth, h: p.viewportHeight, dpr: p.devicePixelRatio };
+  const { result } = await daemon.call<{ result?: { sx: number; sy: number; w: number; h: number; dpr: number } }>(
+    Methods.DomEvaluate, { tabId, code: "return { sx: window.mozInnerScreenX, sy: window.mozInnerScreenY, w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio };" });
+  return result;
+}
+
 export async function trustedScroll(
   daemon: DaemonClient, tabId: number,
   opts: Omit<ScrollParams, "tabId" | "ticks" | "measureOnly"> & TrustedContinuity & {
@@ -338,6 +352,7 @@ export async function trustedScroll(
     const plannedMs = scrollPlanDurationMs(steps);
     if (plannedMs > HUMAN_MAX_CALL_MS) throw tooLongForOneCall("trusted scroll", plannedMs,
       "Scroll a shorter distance per call, use speed \"fast\", or pass readPauses: false.");
+    const rng = createRng(humanOptions?.seed);
     let bursts = 0, pauses = 0, backtracks = 0;
     for (const step of steps) {
       if (step.kind === "pause") {
@@ -346,13 +361,12 @@ export async function trustedScroll(
         continue;
       }
       // A window can move or lose focus during a reading pause. Never reactivate it.
-      const { result: view } = await daemon.call<{ result: { sx: number; sy: number; w: number; h: number; dpr: number } }>(
-        Methods.DomEvaluate, { tabId, code: "return { sx: window.mozInnerScreenX, sy: window.mozInnerScreenY, w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio };" });
+      const view = await viewportGeometry(daemon, tabId);
       if (!view || ![view.sx, view.sy, view.w, view.h, view.dpr].every(Number.isFinite) ||
           view.w <= 0 || view.h <= 0 || view.dpr <= 0)
         throw new ZenToolError("STALE", "trusted scroll refused: invalid viewport geometry");
       await checkFocus(false);
-      const center = () => human ? 0.45 + Math.random() * 0.1 : 0.5;
+      const center = () => human ? 0.45 + rng() * 0.1 : 0.5;
       const fired = await runHelper(["scroll", "--x", String(view.sx + view.w * center()),
         "--y", String(view.sy + view.h * center()), "--dpr", String(view.dpr),
         "--ticks-json", JSON.stringify(step.ticks), "--expect-bundle", ZEN_BUNDLE_ID,
@@ -367,6 +381,9 @@ export async function trustedScroll(
       if (!step.isBacktrack && ((step.dy > 0 && r.atBottom) || (step.dy < 0 && r.atTop) ||
           (!dy && ((step.dx > 0 && r.atRight) || (step.dx < 0 && r.atLeft))))) break;
     }
+    // Wheel bursts move the window; an element inside a nested scroller may still be out of view.
+    if (params.uid || params.locator)
+      r = await daemon.call<ScrollResult>(Methods.DomScroll, { tabId, uid: params.uid, locator: params.locator, timeoutMs: params.timeoutMs });
     const { x, y, atTop, atBottom, atLeft, atRight } = r;
     result = { tabId, x, y, atTop, atBottom, atLeft, atRight, bursts, pauses, backtracks, restoredFocus: false };
     return result;
@@ -394,7 +411,7 @@ export async function trustedMoveMouse(
       throw new ZenToolError("STALE", "Missing mouse coordinates. Update the Zen extension.");
     }
     const dpr = String(devicePixelRatio);
-    const cursor = await pathStart(before, { x: screenX, y: screenY }, devicePixelRatio, opts.keepCursor);
+    const cursor = await pathStart({ x: screenX, y: screenY }, devicePixelRatio);
     const path = planMousePath(cursor, { x: screenX, y: screenY }, opts);
     const fired = await runHelper([
       "move", "--path-json", JSON.stringify(path), "--dpr", dpr, "--expect-bundle", ZEN_BUNDLE_ID,
@@ -486,7 +503,7 @@ export async function trustedHover(
   }
   let path = [{ ...point, delayMs: 0 }];
   if (opts.human && options.move !== false) {
-    const cursor = await pathStart(before, point, devicePixelRatio, opts.keepCursor);
+    const cursor = await pathStart(point, devicePixelRatio);
     path = planMousePath(cursor, point, options);
   }
   // The helper waits before each waypoint including the final dwell.
@@ -541,7 +558,7 @@ export async function trustedClick(
       clickPoint = await verifyPoint(daemon, tabId, target, check, point, "click");
     };
     if (options.move !== false) {
-      const cursor = await pathStart(before, point, check.devicePixelRatio, opts.keepCursor);
+      const cursor = await pathStart(point, check.devicePixelRatio);
       const path = planMousePath(cursor, point, options);
       extra.push("--path", path.map(p => [p.x, p.y, p.delayMs].join(",")).join(";"));
     }

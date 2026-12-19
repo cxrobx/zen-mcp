@@ -60,7 +60,9 @@ console.log(JSON.stringify(args[0] === "front"
     if (method.startsWith("dom.")) calls.push({ method, params, time: Date.now() });
     if (method === "dom.trustedPoint") {
       assert.equal(params.scroll, false);
-      result = !params.activate && refuse ? { ok: false, reason: refuse } : { ok: true };
+      result = !params.activate && refuse ? { ok: false, reason: refuse }
+        : params.x === 0 ? { ok: true, screenX: 100, screenY: 200, viewportWidth: 800, viewportHeight: 600, devicePixelRatio: 2 }
+        : { ok: true };
     }
     if (method === "dom.evaluate") result = { result: { sx: 100, sy: 200, w: 800, h: 600, dpr: 2 } };
     if (method === "dom.scroll") {
@@ -113,9 +115,13 @@ console.log(JSON.stringify(args[0] === "front"
   human.bursts.forEach(ticks);
   assert.equal(reads, 3);
   const measurements = calls.filter(c => c.method === "dom.scroll");
-  const views = calls.filter(c => c.method === "dom.evaluate");
+  const views = calls.filter(c => c.method === "dom.trustedPoint" && c.params.x === 0);
   assert.ok(views[1].time - measurements[1].time >= 95);
-  assert.deepEqual(calls.filter(c => c.method === "dom.trustedPoint").map(c => c.params.activate), [true, false, false]);
+  // Focus checks (no point given); the x/y calls read the viewport geometry before each burst.
+  assert.deepEqual(calls.filter(c => c.method === "dom.trustedPoint" && c.params.x === undefined).map(c => c.params.activate), [true, false, false]);
+  assert.equal(calls.filter(c => c.method === "dom.trustedPoint" && c.params.x === 0).length, 2);
+  // Geometry came from the isolated-world point read, not a page-world evaluate.
+  assert.ok(!calls.some(c => c.method === "dom.evaluate"));
   assert.deepEqual(human.log.at(-1).args, ["restore", "--pid", "42"]);
 
   const plain = await scroll({ human: false, x: -37, y: 421, keepFront: true });
