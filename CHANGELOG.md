@@ -1,5 +1,17 @@
 # Changelog
 
+## Human mode: typing re-checks focus, and no call runs past 60 s (2026-12-18, server only)
+
+- Trusted typing is sent in chunks of about 1.5 s. Before each chunk after the first it checks
+  again that the tab is active, the window has focus and the field is focused. If any of that
+  changed (the user switched tabs mid-typing), it stops and says how many characters were
+  typed, instead of sending the rest of the text to whatever now has focus.
+- Human and trusted typing and scrolling plan their duration up front. A call planned past 60 s
+  (`HUMAN_MAX_CALL_MS`) is refused with nothing sent: the MCP client stops waiting long before
+  that, the server kept typing into the real browser, and a retry typed it all again.
+- Pause options now have upper bounds: navigation `humanOptions.minMs`/`maxMs` and scroll
+  `pauseMinMs`/`pauseMaxMs` at 10 s, `reading_pause` `minMs`/`maxMs` at 60 s.
+
 ## evaluate_script: only a real login check gets the autofill note (2026-12-18, server only)
 
 - A script now counts as a login check only when it selects or tests a password field

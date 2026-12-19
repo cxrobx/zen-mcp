@@ -224,6 +224,23 @@ export function splitTypingChunks(actions: TypingAction[], maxChunkDurationMs = 
   return chunks;
 }
 
+/**
+ * Longest a single human-mode call may run. Past this the MCP client gives up waiting while
+ * the server keeps typing or scrolling in the user's real browser, and a retry repeats it,
+ * so longer plans are refused before any input is sent.
+ */
+export const HUMAN_MAX_CALL_MS = 60_000;
+
+/** Planned wall time of a scroll plan: reading pauses plus every wheel tick's delay. */
+export function scrollPlanDurationMs(steps: ScrollStep[]): number {
+  let ms = 0;
+  for (const step of steps) {
+    if (step.kind === "pause") ms += step.ms;
+    else for (const tick of step.ticks) ms += tick.delayMs;
+  }
+  return ms;
+}
+
 export type HumanScrollSpeed = "slow" | "normal" | "fast";
 export interface HumanScrollOptions {
   speed?: HumanScrollSpeed;

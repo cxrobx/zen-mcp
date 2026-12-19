@@ -166,8 +166,8 @@ case "$1" in
     esac
     echo '{"ok":true}' ;;
   type)
-    cat > "$0.actions"
-    echo "$@" > "$0.type"
+    cat >> "$0.actions"; echo >> "$0.actions"
+    echo "$@" >> "$0.type"
     echo '{"ok":true}' ;;
   *) exit 2 ;;
 esac
@@ -184,7 +184,8 @@ esac
     assert.deepEqual(calls.pop(), { tabId: 123, locator: { kind: "css", selector: "#field" }, text: "test", delayMs: 3 });
   }
   const humanOptions = { seed: 5, typoRate: 0.25, clickFirst: true };
-  for (const text of ["", "short", "longer text 🦊 ".repeat(25)]) {
+  assert.ok(splitTypingChunks(planTypingSequence("longer text 🦊 ".repeat(12), humanOptions).actions).length > 1);
+  for (const text of ["", "short", "longer text 🦊 ".repeat(12)]) {
     const result = await call({ text, human: true, humanOptions, clearFirst: true });
     const plan = planTypingSequence(text, humanOptions);
     assert.match(result.content[0].text, new RegExp(plan.actions.length + " keystrokes, " + plan.typos + " typos corrected"));
@@ -197,19 +198,31 @@ esac
     }
     calls.length = 0;
   }
+  const tooLong = await call({ text: "longer text 🦊 ".repeat(25), human: true, humanOptions });
+  assert.match(tooLong.content[0].text, /BAD_INPUT.*over the 60 s limit.*Nothing was sent/);
+  assert.equal(calls.length, 0);
+  // The helper appends one line per trusted "type" call; trusted typing is sent in ~1.5 s chunks.
+  const typed = async () => ({
+    args: (await readFile(helper + ".type", "utf8")).trim().split("\n"),
+    actions: (await readFile(helper + ".actions", "utf8")).trim().split("\n").flatMap(l => JSON.parse(l)),
+  });
+  const clearTyped = () => Promise.all([".type", ".actions"].map(x => rm(helper + x, { force: true })));
   const text = "Keyboard test!";
   const result = await call({ text, trusted: true, human: true, humanOptions, clearFirst: true });
   assert.match(result.content[0].text, /trusted typed/);
-  assert.match(await readFile(helper + ".type", "utf8"), /--actions-json - .*--clear-first 1/);
-  assert.deepEqual(JSON.parse(await readFile(helper + ".actions", "utf8")), planTypingSequence(text, humanOptions).actions);
+  const human = await typed();
+  assert.ok(human.args.length > 1);
+  assert.deepEqual(human.args.map(a => /--actions-json - .*--clear-first 1/.test(a)), human.args.map((_, i) => i === 0));
+  assert.deepEqual(human.actions, planTypingSequence(text, humanOptions).actions);
   assert.equal((await readFile(helper + ".restore", "utf8")).trim(), "restore --pid 456");
+  await clearTyped();
   const fixed = await call({ text: "a🌍", trusted: true, delayMs: 17 });
   assert.match(fixed.content[0].text, /2 keystrokes, 0 typos/);
   const fixedActions = Array.from("a🌍", ch => ({ kind: "char", ch, delayMs: 17 }));
-  assert.deepEqual(JSON.parse(await readFile(helper + ".actions", "utf8")), fixedActions);
+  assert.deepEqual((await typed()).actions, fixedActions);
   focused = false;
   const refused = await call({ text: "stop", trusted: true });
   assert.equal(refused.isError, true);
-  assert.deepEqual(JSON.parse(await readFile(helper + ".actions", "utf8")), fixedActions);
+  assert.deepEqual((await typed()).actions, fixedActions);
   assert.equal(calls.length, 0);
 });

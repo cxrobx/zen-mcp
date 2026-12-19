@@ -16,7 +16,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
-  planHumanScroll, type HumanScrollOptions, type ScrollParams, type ScrollResult, type ScrollStep,
+  planHumanScroll, scrollPlanDurationMs, splitTypingChunks, HUMAN_MAX_CALL_MS, type HumanScrollOptions, type ScrollParams, type ScrollResult, type ScrollStep,
   type GetPageResult,
   type LocatorSpec,
   Methods,
@@ -335,6 +335,9 @@ export async function trustedScroll(
     if (!r.targetDelta) throw new ZenToolError("UPSTREAM", "Trusted scrolling requires extension support for measureOnly.");
     const { dx, dy } = r.targetDelta;
     const steps = human ? planHumanScroll(dx, dy, humanOptions).steps : smoothScroll(dx, dy);
+    const plannedMs = scrollPlanDurationMs(steps);
+    if (plannedMs > HUMAN_MAX_CALL_MS) throw tooLongForOneCall("trusted scroll", plannedMs,
+      "Scroll a shorter distance per call, use speed \"fast\", or pass readPauses: false.");
     let bursts = 0, pauses = 0, backtracks = 0;
     for (const step of steps) {
       if (step.kind === "pause") {
@@ -641,6 +644,13 @@ export function xpathLiteral(s: string): string {
   return `concat(${s.split("'").map((part) => `'${part}'`).join(`, "'", `)})`;
 }
 
+const TYPE_CHUNK_MS = 1500;
+
+export function tooLongForOneCall(what: string, plannedMs: number, hint: string): ZenToolError {
+  return new ZenToolError("BAD_INPUT",
+    `${what} refused: it is planned to take ${Math.round(plannedMs / 1000)} s, over the ${HUMAN_MAX_CALL_MS / 1000} s limit for one call. Nothing was sent.`, hint);
+}
+
 export async function trustedType(
   daemon: DaemonClient, tabId: number, target: TrustedTarget, text: string,
   opts: TrustedContinuity & { human?: boolean | HumanTypeOptions; delayMs?: number; clearFirst?: boolean; timeoutMs?: number } = {},
@@ -650,6 +660,12 @@ export async function trustedType(
   const plan = opts.human ? planTypingSequence(text, options) : {
     actions: chars.map(ch => ({ kind: "char" as const, ch, delayMs: opts.delayMs ?? 0 })), typos: 0,
   };
+  const plannedMs = plan.actions.reduce((ms, a) => ms + a.delayMs, 0);
+  if (plannedMs > HUMAN_MAX_CALL_MS) throw tooLongForOneCall("trusted typing", plannedMs,
+    "Split the text across several calls, raise wpm, or lower delayMs.");
+  // Re-check focus between chunks: a user switching tabs mid-typing must not receive the rest.
+  const chunks = splitTypingChunks(plan.actions, plan.actions.reduce((ms, a) => Math.max(ms, a.delayMs), TYPE_CHUNK_MS));
+  if (!chunks.length) chunks.push([]); // still clear an emptied field
   const type = async () => {
     const click = await trustedClick(daemon, tabId, target, opts.timeoutMs, {
       keepFront: true, keepCursor: opts.keepCursor, tracker: opts.tracker, human: opts.human ? { seed: options.seed } : false,
@@ -659,10 +675,25 @@ export async function trustedType(
       { tabId, ...target, requireEditableFocus: true, activate: false, scroll: false, timeoutMs: 1000 });
     if (!check.ok) throw refusal("before typing", check, "key");
     const started = Date.now();
-    const fired = await runHelper(["type", "--actions-json", "-", "--expect-bundle", ZEN_BUNDLE_ID,
-      ...(opts.clearFirst ? ["--clear-first", "1"] : [])], undefined, plan.actions);
-    if (fired.ok !== true) throw new ZenToolError("STALE", "Trusted typing interrupted. Check focus and field contents.");
-    noteAction(opts, fired);
+    let sentChars = 0, sentKeys = 0;
+    const progress = () => `${sentChars} of ${chars.length} characters (${sentKeys} of ${plan.actions.length} keystrokes) were typed before it stopped`;
+    for (const [i, chunk] of chunks.entries()) {
+      if (i > 0) {
+        const again = await daemon.call<TrustedPointResult>(Methods.DomTrustedPoint,
+          { tabId, ...target, requireEditableFocus: true, activate: false, scroll: false, timeoutMs: 1000 });
+        if (!again.ok || again.tabActive === false || again.windowFocused === false)
+          throw new ZenToolError("STALE",
+            `Trusted typing stopped: focus left the field (${again.reason ?? "tab or window lost focus"}). ${progress()}.`,
+            "Check the field's contents before retrying, so the text isn't typed twice.");
+      }
+      const fired = await runHelper(["type", "--actions-json", "-", "--expect-bundle", ZEN_BUNDLE_ID,
+        ...(opts.clearFirst && i === 0 ? ["--clear-first", "1"] : [])], undefined, chunk);
+      if (fired.ok !== true) throw new ZenToolError("STALE",
+        `Trusted typing interrupted. ${progress()}.`, "Check focus and field contents before retrying.");
+      noteAction(opts, fired);
+      sentKeys += chunk.length;
+      for (const a of chunk) sentChars += a.kind === "char" ? 1 : -1;
+    }
     return { ...click, typing: { chars: chars.length, keystrokes: plan.actions.length,
       typos: plan.typos, durationMs: Date.now() - started } };
   };

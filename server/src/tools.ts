@@ -7,7 +7,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
   planNavPause, redactUrl, type HumanNavOptions, type ResolveLinkResult,
-  planTypingSequence, splitTypingChunks,
+  planTypingSequence, splitTypingChunks, HUMAN_MAX_CALL_MS, scrollPlanDurationMs,
   type GetPageResult,
   type PagesListParams,
   type ClearCookiesResult,
@@ -60,7 +60,7 @@ import { type FeedbackOptions, feedbackLine, truncateOneLine } from "./feedback.
 import { continueCursor, withResponseBudget } from "./response-budget.js";
 import { LOGIN_STATE_PROBE, parseLoginState, reviewLoginCheck } from "./autofill-hint.js";
 import { parseLocator } from "./locator.js";
-import { type TrustedClickResult, type TrustedTarget, trustedClick, trustedScroll, trustedType, trustedHover, withTrustedFocus, trustedKey, trustedMoveMouse, xpathLiteral } from "./trusted.js";
+import { type TrustedClickResult, type TrustedTarget, trustedClick, trustedScroll, trustedType, trustedHover, withTrustedFocus, trustedKey, trustedMoveMouse, xpathLiteral, tooLongForOneCall } from "./trusted.js";
 import { useSavedLogin } from "./saved-login.js";
 import {
   GOAL_DEFAULT_MAX_STEPS,
@@ -1570,6 +1570,8 @@ export function registerTools(
     },
   ): Promise<ToolResponse> {
     const plan = planTypingSequence(text, opts.humanOptions);
+    if (plan.totalDelayMs > HUMAN_MAX_CALL_MS) throw tooLongForOneCall("human typing", plan.totalDelayMs,
+      "Split the text across several calls, or raise humanOptions.wpm.");
     const chunks = splitTypingChunks(plan.actions, 8000);
     if (!chunks.length) chunks.push([]); // still clear and finalize an empty field
     let last: InteractionResult | undefined;
@@ -1587,8 +1589,8 @@ export function registerTools(
   }
 
   const pauseOptions = z.object({
-    minMs: z.number().int().nonnegative().optional(),
-    maxMs: z.number().int().nonnegative().optional(),
+    minMs: z.number().int().nonnegative().max(10_000).optional(),
+    maxMs: z.number().int().nonnegative().max(10_000).optional(),
     seed: z.number().int().optional(),
   });
   const navTiming = { human: z.boolean().optional(), humanOptions: pauseOptions.optional() };
@@ -2917,8 +2919,8 @@ export function registerTools(
         mode: z.enum(["skim", "normal", "careful"]).optional(),
         wpm: z.number().positive().optional(),
         words: z.number().int().nonnegative().optional(),
-        minMs: z.number().int().nonnegative().optional(),
-        maxMs: z.number().int().nonnegative().optional(),
+        minMs: z.number().int().nonnegative().max(HUMAN_MAX_CALL_MS).optional(),
+        maxMs: z.number().int().nonnegative().max(HUMAN_MAX_CALL_MS).optional().describe("Longest pause, default 15000 ms, at most 60000."),
         idleMovement: z.boolean().optional(),
         seed: z.number().int().optional(),
         timeoutMs: z.number().int().positive().optional().describe("Locator wait, capped at 12000 ms."),
@@ -2983,8 +2985,8 @@ export function registerTools(
         humanOptions: z.object({
           speed: z.enum(["slow", "normal", "fast"]).optional(),
           readPauses: z.boolean().optional(),
-          pauseMinMs: z.number().int().nonnegative().optional(),
-          pauseMaxMs: z.number().int().nonnegative().optional(),
+          pauseMinMs: z.number().int().nonnegative().max(10_000).optional(),
+          pauseMaxMs: z.number().int().nonnegative().max(10_000).optional(),
           backtrack: z.boolean().optional(),
           backtrackChance: z.number().min(0).max(1).optional(),
           seed: z.number().int().optional(),
@@ -3030,6 +3032,9 @@ export function registerTools(
           if (!r.targetDelta) throw new Error("Human scrolling requires an updated extension");
           const { dx, dy } = r.targetDelta;
           const plan = planHumanScroll(dx, dy, humanOptions);
+          const plannedMs = scrollPlanDurationMs(plan.steps);
+          if (plannedMs > HUMAN_MAX_CALL_MS) throw tooLongForOneCall("human scroll", plannedMs,
+            "Scroll a shorter distance per call, use speed \"fast\", or pass readPauses: false.");
           let bursts = 0, pauses = 0, backtracks = 0;
           for (const step of plan.steps) {
             if (step.kind === "pause") {

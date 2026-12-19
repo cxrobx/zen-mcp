@@ -21,6 +21,7 @@
     "test:human-navigation": "npm run build && node --test scripts/human-navigation.test.mjs",
     "test:human-scroll": "npm run build && node --test scripts/human-scroll.test.mjs",
     "test:human-typing": "npm run build && node --test scripts/human-typing.test.mjs",
+    "test:human-limits": "npm run build:shared && npm run build:server && node --test scripts/human-limits.test.mjs",
     "test:human-hover": "npm run build && node --test scripts/human-hover.test.mjs",
     "test:human-click": "npm run build && node --test scripts/human-click.test.mjs",
     "test:human-mouse": "npm run build && node --test scripts/human-mouse.test.mjs",
