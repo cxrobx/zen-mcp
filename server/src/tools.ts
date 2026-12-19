@@ -1,7 +1,13 @@
+import { type AgentAction, AgentModeController, agentModeShape, loadAgentModeConfig, widenedAgentModeKeys } from "./agent-mode.js";
+import { setTimeout as sleep } from "node:timers/promises";
+import { canonicalUrl, SessionNavTracker } from "./nav-session.js";
+import { viewportText } from "./viewport-ocr.js";
 import { createHash } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
+  planNavPause, redactUrl, type HumanNavOptions, type ResolveLinkResult,
+  planTypingSequence, splitTypingChunks,
   type GetPageResult,
   type PagesListParams,
   type ClearCookiesResult,
@@ -14,6 +20,7 @@ import {
   type InfoGetResult,
   type InteractionResult,
   type LocatorSpec,
+  type MoveMouseResult,
   Methods,
   type NavigateHistoryDirection,
   type NavMemoryForgetResult,
@@ -31,6 +38,9 @@ import {
   type ScreenshotPageResult,
   type SelectOptionResult,
   type SetCookiesResult,
+  planReadingPause,
+  type ViewportReadingStatsResult,
+  planHumanScroll,
   type ScrollResult,
   type SnapshotNode,
   type StorageClearResult,
@@ -50,7 +60,7 @@ import { type FeedbackOptions, feedbackLine, truncateOneLine } from "./feedback.
 import { continueCursor, withResponseBudget } from "./response-budget.js";
 import { LOGIN_STATE_PROBE, parseLoginState, reviewLoginCheck } from "./autofill-hint.js";
 import { parseLocator } from "./locator.js";
-import { type TrustedClickResult, trustedClick, trustedKey, xpathLiteral } from "./trusted.js";
+import { type TrustedClickResult, type TrustedTarget, trustedClick, trustedScroll, trustedType, trustedHover, withTrustedFocus, trustedKey, trustedMoveMouse, xpathLiteral } from "./trusted.js";
 import { useSavedLogin } from "./saved-login.js";
 import {
   GOAL_DEFAULT_MAX_STEPS,
@@ -524,23 +534,6 @@ function cookieStoreOf(decision: ContainerDecision): string {
 }
 
 /**
- * Two URLs name the same page for reuse purposes. Deliberately conservative: only a
- * trailing-slash difference on an empty path is normalized away, because query and fragment
- * carry real state on app routes (mail.google.com/#inbox is not the inbox root).
- */
-function canonicalUrl(url: string): string {
-  try {
-    const parsed = new URL(url);
-    if (parsed.pathname === "/" && !parsed.search && !parsed.hash) {
-      return `${parsed.protocol}//${parsed.host}`;
-    }
-    return parsed.href.replace(/\/$/, "");
-  } catch {
-    return url.replace(/\/$/, "");
-  }
-}
-
-/**
  * A tab reports about:blank until its first navigation commits, so an open_url issued
  * seconds after another would not see the tab it just opened and would duplicate it. Keep a
  * short-lived record of what this session asked each tab to load and treat that as the tab's
@@ -599,18 +592,129 @@ function snapshotErrorText(message: string): string {
   return `the in-page snapshot walk threw and produced nothing: ${message}. This is a bug in the snapshot code, not an empty page - report it rather than concluding the page has no controls.`;
 }
 
-const TRUSTED_DESCRIPTION =
-  "Opt-in: post ONE real OS-level click (isTrusted: true) instead of a synthetic one, for controls that ignore synthetic events (Material dropdowns, a button that opens a popup window). It brings this tab and its window to the front, moves the real cursor for a moment and puts it back, and hands focus back to the app that had it. It refuses, clicking nothing, if the element is covered, moves, or Zen is not frontmost. Needs the native helper (native/build.sh) and macOS Accessibility. Leave unset for normal background use.";
+const TRUSTED_DESCRIPTION = {
+  type: "Opt-in: focus Zen and click the field, then post real macOS keystrokes. Requires Accessibility. Leave Zen in front until typing finishes.",
+  hover: "Opt-in: move the real OS cursor to trigger CSS :hover, with an optional real click.",
+  click: "Opt-in: post ONE real OS-level click (isTrusted: true) instead of a synthetic one, for controls that ignore synthetic events (Material dropdowns, a button that opens a popup window).",
+  move: "Opt-in: move the real OS cursor without clicking (isTrusted: true).",
+};
+
+function trustedMouseDescription(action: keyof typeof TRUSTED_DESCRIPTION): string {
+  return TRUSTED_DESCRIPTION[action] +
+    " It brings this tab and its window to the front, moves the real cursor for a moment and puts it back, and hands focus back to the app that had it. It refuses, " +
+    (action === "click" ? "clicking nothing" : "without moving") +
+    ", if the element is covered, moves, or Zen is not frontmost. Needs the native helper (native/build.sh) and macOS Accessibility. Leave unset for normal background use.";
+}
+
+const peek = z.array(z.string()).max(6).optional().describe(
+  "Briefly hover over these locators in order along curved paths before the final target.",
+);
+
+const humanClickShape = {
+  peek,
+  human: z.boolean().optional().describe("Vary the click point, approach and timing. Does not enable trusted input."),
+  humanOptions: z.object({
+    spread: z.number().min(0).max(1).optional(),
+    margin: z.number().min(0).max(0.5).optional(),
+    preDwellMs: z.number().int().min(0).max(1000).optional(),
+    holdMs: z.number().int().min(0).max(1000).optional(),
+    move: z.boolean().optional(),
+    durationMs: z.number().int().min(0).max(5000).optional(),
+    overshoot: z.boolean().optional(),
+    seed: z.number().int().optional(),
+  }).optional().describe("Only used with human: true. Margin and spread are fractions of the box and usable span."),
+};
+
+const hoverShape = {
+  peek,
+  human: z.boolean().optional().describe("Approach a varied point and dwell with small cursor movements."),
+  humanOptions: humanClickShape.humanOptions.unwrap().omit({ preDwellMs: true }).extend({
+    // The native helper limits the entire move path, including the dwell, to five seconds.
+    durationMs: z.number().int().min(0).max(4000).optional(),
+    dwellMs: z.number().int().min(0).max(1000).optional(),
+    drift: z.boolean().optional().describe("Allow small synthetic cursor movements during the dwell."),
+  }).optional(),
+  select: z.boolean().optional().describe("After hovering and dwelling on the target, click/select it."),
+  trusted: z.boolean().optional().describe(trustedMouseDescription("hover")),
+};
+
+type MouseRequest = {
+  trusted?: boolean; human?: boolean; peek?: string[]; select?: boolean;
+  humanOptions?: z.infer<typeof hoverShape.humanOptions> | z.infer<typeof humanClickShape.humanOptions>;
+};
+
+function noteLine(note?: string): string {
+  return note ? "\n" + note : "";
+}
+
+async function mouseAction(
+  resolution: Awaited<ReturnType<AgentModeController["resolveInteraction"]>>,
+  sessionNav: SessionNavTracker,
+  daemon: DaemonClient, page: PageInfo, target: TrustedTarget, label: string,
+  action: "click" | "hover", opts: MouseRequest, timeoutMs?: number,
+): Promise<ToolResponse> {
+  const { tabId } = page;
+  const stops = (opts.peek ?? []).map(toLocator);
+  const prefix = stops.length ? `peeked ${stops.length} item${stops.length === 1 ? "" : "s"}, ` : "";
+  const clicking = action === "click";
+  const human = opts.human || stops.length ? opts.humanOptions ?? true : undefined;
+  type HoverDetails = Pick<InteractionResult, "dwellMs" | "hoverPoint" | "selected">;
+  const describeHover = (r: HoverDetails) =>
+    landed({ clickPoint: r.hoverPoint }) + (r.dwellMs === undefined ? "" : ` dwell=${r.dwellMs}ms`) +
+    (r.selected ? " selected" : "");
+  const { useTrusted, note, ...continuity } = resolution;
+  if (useTrusted) {
+    const run = async (): Promise<TrustedClickResult & HoverDetails> => {
+      for (const locator of stops)
+        await trustedHover(daemon, tabId, { locator }, timeoutMs, { ...continuity, human: true, dwellMs: 200, keepFront: true });
+      const keepFront = continuity.keepFront || stops.length > 0;
+      return clicking
+        ? trustedClick(daemon, tabId, target, timeoutMs, { ...continuity, human, keepFront })
+        : trustedHover(daemon, tabId, target, timeoutMs, { ...continuity, human, keepFront, select: opts.select });
+    };
+    const r = stops.length && !continuity.keepFront ? await withTrustedFocus(run, continuity.tracker) : await run();
+    if (clicking) return ok(prefix + trustedText(label, r));
+    const details = describeHover(r);
+    const opened = r.opened.map(p => `\nopened: tabId=${p.tabId} ${p.url} "${p.title}"`).join("");
+    return ok(`${prefix}trusted hover on ${label}${details}${r.restoredFocus ? " (focus handed back)" : ""}${opened}`);
+  }
+  for (const locator of stops) {
+    await daemon.call(Methods.DomHoverByLocator, {
+      tabId, locator, timeoutMs, human: { dwellMs: 200 },
+    });
+  }
+  const uid = "uid" in target;
+  const method = clicking ? (uid ? Methods.DomClick : Methods.DomClickByLocator)
+    : (uid ? Methods.DomHover : Methods.DomHoverByLocator);
+  const select = opts.select === true;
+  const r = await daemon.call<InteractionResult>(method, {
+    tabId, ...target, timeoutMs,
+    ...(select ? { human: { ...opts.humanOptions, select: true } } : human ? { human } : {}),
+    ...(clicking || select ? { watchNetwork: !featureOff("network") } : {}),
+  });
+  const what = label + (uid ? ` on tabId=${tabId}` : "");
+  const text = clicking ? `clicked ${what}${landed(r)}` : `hovered ${what}${describeHover(r)}`;
+  return okWithFeedback(sessionNav, page, prefix + text + noteLine(note), r, clicking || select ? { click: true } : undefined);
+}
+
+function landed({ clickPoint }: Pick<InteractionResult, "clickPoint">): string {
+  return clickPoint ? ` at (${clickPoint.relX.toFixed(3)}, ${clickPoint.relY.toFixed(3)})` : "";
+}
 
 function trustedText(what: string, r: TrustedClickResult): string {
   const opened = r.opened.map((p) => `\nopened: tabId=${p.tabId} ${p.url} "${p.title}"`).join("");
-  return `trusted click on ${what}${r.matchedTag ? ` <${r.matchedTag.toLowerCase()}>` : ""}; page: ${r.url}${r.restoredFocus ? " (focus handed back)" : ""}${opened}`;
+  return `trusted click on ${what}${landed(r)}${r.matchedTag ? ` <${r.matchedTag.toLowerCase()}>` : ""}; page: ${r.url}${r.restoredFocus ? " (focus handed back)" : ""}${opened}`;
 }
 
 const TRUSTED_KEY_DESCRIPTION =
   "Opt-in: post ONE real OS-level key press (isTrusted: true), so the browser's own handling runs too: Tab moves focus, Enter submits, ArrowDown/Enter drive a listbox. With selector, the element gets a trusted click first (that is how a person focuses it); without, the key goes to whatever has focus in this tab. Same costs and refusals as trusted click; Cmd+Q and Cmd+Opt+Esc are refused. Leave unset for normal background use.";
 
-function okWithFeedback(text: string, r: InteractionResult, opts?: FeedbackOptions): ToolResponse {
+function okWithFeedback(sessionNav: SessionNavTracker | undefined, page: PageInfo, text: string, r: InteractionResult, opts?: FeedbackOptions): ToolResponse {
+  if (sessionNav && r.feedback?.navigated && r.feedback.url) {
+    sessionNav.recordTabSelected(page.tabId, effectivePageUrl(page), page.title,
+      { cookieStoreId: page.cookieStoreId, containerName: page.containerName });
+    sessionNav.recordVisit({ tabId: page.tabId, url: r.feedback.url, title: r.feedback.title, source: "interaction" });
+  }
   return withNavMeta(ok(`${text}${feedbackLine(r, opts)}`), {
     ...(r.feedback?.url ? { url: r.feedback.url } : {}),
     ...(r.feedback?.navigated ? { navigated: true } : {}),
@@ -763,8 +867,19 @@ export function registerTools(
   scope: ScopeRef,
   identity: ServerIdentity,
   nav: NavContext,
+  agentMode = new AgentModeController(loadAgentModeConfig()),
 ): void {
   activeNav = nav;
+  const sessionNav = new SessionNavTracker();
+  function noteSelection(page: PageInfo) {
+    sessionNav.recordTabSelected(page.tabId, effectivePageUrl(page), page.title,
+      { cookieStoreId: page.cookieStoreId, containerName: page.containerName });
+  }
+  function noteNavigation(page: NewPageResult, url: string, source: string) {
+    rememberPendingUrl(page.tabId, url);
+    sessionNav.recordVisit({ tabId: page.tabId, url, source,
+      cookieStoreId: page.cookieStoreId, containerName: page.containerName });
+  }
   // Every tool's final (nav-captured, redacted) handler, by name, so `batch` runs a step exactly
   // as a direct call would: same validation, same nav capture, same redaction.
   const registry = new Map<string, BatchEntry>();
@@ -783,6 +898,41 @@ export function registerTools(
       return (mcp.registerTool as any)(name, config, wrapped);
     },
   };
+
+  server.registerTool(
+    "set_agent_mode",
+    {
+      title: "Inspect or change this session's foreground input mode",
+      description: "No arguments reports configuration and live focus, lock and idle state. Background (default) uses synthetic input. foreground_trusted controls the real cursor and keyboard. auto_idle does so while idle and yields on user activity. Social scope follows configured human-input sites. Explicit trusted=false and active=false override these defaults.",
+      inputSchema: agentModeShape,
+    },
+    async (patch = {}) => {
+      try {
+        // The agent may narrow the mode, never widen it: trusted input stays the user's opt-in
+        // (their agent-mode.json, env or CLI flag), so a prompt-injected page can't turn on the
+        // real cursor and keyboard for itself.
+        const widened = widenedAgentModeKeys(agentMode.getConfig(), patch);
+        if (widened.length) {
+          throw new ZenToolError(
+            "BAD_INPUT",
+            `set_agent_mode can only narrow the mode from a tool call; refused: ${widened.join(", ")}. Nothing changed.`,
+            "Widening (more trusted input, wider scope, shorter idle, fallback on lock, sticky cursor/focus, foreground tabs) is the user's choice: their ~/.config/zen-mcp/agent-mode.json, ZEN_MCP_AGENT_* env or CLI flags.",
+          );
+        }
+        agentMode.update(patch);
+        const front = await agentMode.readFront().catch(() => null);
+        const status = front
+          ? `front=${front.bundleId || "(unknown)"} locked=${front.locked} idleSeconds=${Math.round(front.idleSeconds)}`
+          : "front/lock/idle unavailable (native helper unavailable)";
+        return ok(`${agentMode.summaryLine()}\n${status}`);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  const interaction = (page: PageInfo, action: AgentAction, explicitTrusted?: boolean) =>
+    agentMode.resolveInteraction({ url: effectivePageUrl(page), nav, action, explicitTrusted });
 
   let routes: RouteTable = loadRouteTable();
   if (routes.error) {
@@ -1111,9 +1261,10 @@ export function registerTools(
     },
     async ({ url, active }) => {
       try {
+        active = await agentMode.resolveTabActive({ url, nav, explicitActive: active });
         const decision = await decideContainer(url);
         const r = await openTab(url, decision.container?.cookieStoreId, active);
-        rememberPendingUrl(r.tabId, url);
+        noteNavigation(r, url, "new_page");
         const cn = r.containerName ?? "no container";
         // The tab reports about:blank until the load commits; report what it was asked for.
         const lines = [`new page tabId=${r.tabId} -> ${url} (${cn})`, decisionLine(decision)];
@@ -1131,7 +1282,7 @@ export function registerTools(
     {
       title: "Open URL in the owning container",
       description:
-        "Preferred way to reach a URL. Routes it to the container that owns the domain (rules in the container route table, see container_routes), then goes to the tab already open on that host in that container instead of stacking up duplicates - focusing it if it is already at that URL, otherwise navigating it. Opens a new tab in the right container only when no such tab is visible. Route rules outrank the session default container, so a project's URL lands in that project's cookie jar from any zen-* server. On a configured console host (a shared multi-project host like a search console), routing needs the URL to name a container's domain or alias; when it names none this errors and opens nothing - pass container explicitly to override. Reuse prefers a tab in the ACTIVE Zen workspace and then looks in the other workspaces: a logged-in tab sitting in another workspace is reused in place (reads and DOM tools reach it by tabId) rather than a fresh tab landing on a login page. Stays in the background unless active=true, which on an other-workspace tab makes Zen switch to it.",
+        "Configured careful sites default to a fresh background tab to preserve existing tabs. For other sites, routes it to the container that owns the domain (rules in the container route table, see container_routes), then goes to the tab already open on that host in that container instead of stacking up duplicates - focusing it if it is already at that URL, otherwise navigating it. Opens a new tab in the right container only when no such tab is visible. Route rules outrank the session default container, so a project's URL lands in that project's cookie jar from any zen-* server. On a configured console host (a shared multi-project host like a search console), routing needs the URL to name a container's domain or alias; when it names none this errors and opens nothing - pass container explicitly to override. Reuse prefers a tab in the ACTIVE Zen workspace and then looks in the other workspaces: a logged-in tab sitting in another workspace is reused in place (reads and DOM tools reach it by tabId) rather than a fresh tab landing on a login page. Stays in the background unless active=true, which on an other-workspace tab makes Zen switch to it.",
       inputSchema: {
         url: z.string().describe("Target URL"),
         container: z
@@ -1144,7 +1295,7 @@ export function registerTools(
           .enum(["host", "exact", "never"])
           .optional()
           .describe(
-            'How hard to look for an existing tab. "host" (default): reuse a tab already on that host in that container, navigating it to the URL. "exact": reuse only a tab already at that exact URL. "never": always open a new tab.',
+            'How hard to look for an existing tab. "host" (default except on careful sites): reuse a tab already on that host in that container, navigating it to the URL. "exact": reuse only a tab already at that exact URL. "never" (default on careful sites): always open a new tab.',
           ),
         active: z
           .boolean()
@@ -1154,9 +1305,10 @@ export function registerTools(
     },
     async ({ url, container, reuse, active }) => {
       try {
-        const mode: "host" | "exact" | "never" = reuse ?? "host";
+        active = await agentMode.resolveTabActive({ url, nav, explicitActive: active });
         const decision = await decideContainer(url, container);
         const target = parseUrlTarget(url);
+        const mode = reuse ?? nav.defaultTabReuse(target?.host ?? "");
         const store = cookieStoreOf(decision);
         const tail: string[] = [decisionLine(decision)];
         const account = accountNote(decision);
@@ -1180,6 +1332,7 @@ export function registerTools(
             const exact = candidates.find((p) => canonicalUrl(effectivePageUrl(p)) === canonicalUrl(url));
             if (exact) {
               if (active) await daemon.call(Methods.PagesSelect, { tabId: exact.tabId });
+              noteSelection(exact);
               const shown = effectivePageUrl(exact);
               const loading = shown !== exact.url ? " (still loading)" : "";
               const outcome = active
@@ -1206,7 +1359,8 @@ export function registerTools(
             if (pick && mode === "host") {
               const was = effectivePageUrl(pick);
               await daemon.call(Methods.PagesNavigate, { tabId: pick.tabId, url });
-              rememberPendingUrl(pick.tabId, url);
+              noteSelection(pick);
+              noteNavigation(pick, url, "open_url");
               if (active) await daemon.call(Methods.PagesSelect, { tabId: pick.tabId });
               tail.push(
                 `reuse: navigated the open ${target.host} tab in this container${hidden ? " in another Zen workspace" : ""} (${candidates.length} matched; was ${was})${active && hidden ? " and focused it (Zen switched workspace)" : ""}`,
@@ -1225,7 +1379,7 @@ export function registerTools(
         }
 
         const r = await openTab(url, decision.container?.cookieStoreId, active);
-        rememberPendingUrl(r.tabId, url);
+        noteNavigation(r, url, "open_url");
         return withNavMeta(
           ok([`new page tabId=${r.tabId} -> ${url} (${r.containerName ?? "no container"})`, ...tail].join("\n")),
           { url, navigated: true },
@@ -1253,9 +1407,10 @@ export function registerTools(
     },
     async ({ name, url, active }) => {
       try {
+        active = await agentMode.resolveTabActive({ url, nav, explicitActive: active });
         const container = await containerNamed(name, "the name argument");
         const r = await openTab(url, container.cookieStoreId, active);
-        rememberPendingUrl(r.tabId, url);
+        noteNavigation(r, url, "new_page_in_container");
         const lines = [`new page tabId=${r.tabId} -> ${url} (${container.name})`];
         const match = matchContainerRoute(routes, url);
         // The host's own account only applies in the jar the table picked; when the caller
@@ -1296,7 +1451,8 @@ export function registerTools(
       try {
         const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
         await daemon.call(Methods.PagesNavigate, { tabId: page.tabId, url });
-        rememberPendingUrl(page.tabId, url);
+        noteSelection(page);
+        noteNavigation(page, url, "navigate_page");
         const lines = [`tabId=${page.tabId} -> ${url}`];
         const match = matchContainerRoute(routes, url);
         if (match && match.container !== page.containerName) {
@@ -1366,6 +1522,7 @@ export function registerTools(
           throw new ZenToolError("BAD_INPUT", "provide one of: tabId, pageIdx, url, title");
         })();
         await daemon.call(Methods.PagesSelect, { tabId: target.tabId });
+        noteSelection(target);
         const switched = isVisible(target) ? "" : " (was in another Zen workspace - Zen switched to it)";
         return withNavMeta(ok(`selected tabId=${target.tabId} ${target.url}${switched}`), { url: target.url });
       } catch (err) {
@@ -1388,6 +1545,8 @@ export function registerTools(
       try {
         const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
         await daemon.call(Methods.PagesClose, { tabId: page.tabId });
+        sessionNav.recordTabClosed(page.tabId);
+        pendingUrls.delete(page.tabId);
         return ok(`closed tabId=${page.tabId} ${page.url}`);
       } catch (err) {
         return fail(err);
@@ -1395,34 +1554,188 @@ export function registerTools(
     },
   );
 
+  const autoHuman = (human: boolean | undefined, urlOrHost: string | undefined): boolean =>
+    human ?? (urlOrHost ? nav.defaultHuman(urlOrHost) : false);
+
+  async function runHumanType(
+    page: PageInfo,
+    locator: LocatorSpec,
+    selector: string,
+    text: string,
+    opts: {
+      note?: string;
+      humanOptions?: { wpm?: number; typoRate?: number; pauseRate?: number; clickFirst?: boolean; seed?: number };
+      clearFirst?: boolean;
+      timeoutMs?: number;
+    },
+  ): Promise<ToolResponse> {
+    const plan = planTypingSequence(text, opts.humanOptions);
+    const chunks = splitTypingChunks(plan.actions, 8000);
+    if (!chunks.length) chunks.push([]); // still clear and finalize an empty field
+    let last: InteractionResult | undefined;
+    for (const [i, actions] of chunks.entries()) {
+      last = await daemon.call<InteractionResult>(Methods.DomTypeByLocator, {
+        tabId: page.tabId, locator, timeoutMs: opts.timeoutMs, human: opts.humanOptions ?? true, actions,
+        text: chunks.length === 1 ? text : "",
+        clearFirst: i === 0 && !!opts.clearFirst, clickFirst: i === 0 && !!opts.humanOptions?.clickFirst,
+        continuation: i > 0, finalize: i === chunks.length - 1,
+      });
+      if (last.typing?.keystrokes !== actions.length)
+        throw new ZenToolError("STALE", "Typing was not confirmed. Check the field and update the Zen extension before retrying.");
+    }
+    return okWithFeedback(sessionNav, page, `typed ${Array.from(text).length} chars into ${selector} (${plan.actions.length} keystrokes, ${plan.typos} typos corrected)` + noteLine(opts.note), last!);
+  }
+
+  const pauseOptions = z.object({
+    minMs: z.number().int().nonnegative().optional(),
+    maxMs: z.number().int().nonnegative().optional(),
+    seed: z.number().int().optional(),
+  });
+  const navTiming = { human: z.boolean().optional(), humanOptions: pauseOptions.optional() };
+
+  async function moveHistory(page: PageInfo, direction: NavigateHistoryDirection, steps: number,
+    human?: boolean, options?: HumanNavOptions) {
+    noteSelection(page);
+    for (let i = 0; i < steps; i++) {
+      if (human && i) await sleep(planNavPause({ ...options, seed: options?.seed === undefined ? undefined : options.seed + i - 1 }));
+      await daemon.call(Methods.PagesNavigateHistory, { tabId: page.tabId, direction });
+      pendingUrls.delete(page.tabId);
+      if (i < steps - 1) sessionNav.recordHistoryMove(page.tabId, direction, 1);
+    }
+    const current = (await listPages(daemon, !isVisible(page))).find(p => p.tabId === page.tabId);
+    // Zen can still report the starting URL while the last hop commits.
+    const observed = current && current.url !== page.url ? current : undefined;
+    sessionNav.recordHistoryMove(page.tabId, direction, 1, observed?.url, observed?.title);
+    return observed?.url;
+  }
+
   server.registerTool(
     "navigate_history",
     {
       title: "Navigate history",
-      description:
-        "Go back or forward in one tab. Address it by tabId (durable) or pageIdx (positional).",
+      description: "Go back or forward in one tab. Address it by tabId (durable) or pageIdx (positional).",
       inputSchema: {
-        ...targetShape(),
+        ...targetShape(), ...navTiming,
         direction: z.enum(["back", "forward"]),
+        steps: z.number().int().min(1).max(20).optional().describe("Number of back/forward steps (default 1)."),
+        human: z.boolean().optional().describe("Add natural human pauses between multi-step history hops."),
       },
     },
-    async ({ pageIdx, tabId, expectTabSet, direction }) => {
+    async ({ pageIdx, tabId, expectTabSet, direction, steps = 1, human, humanOptions }) => {
       try {
         const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
-        const dir: NavigateHistoryDirection = direction;
-        await daemon.call(Methods.PagesNavigateHistory, {
-          tabId: page.tabId,
-          direction: dir,
+        const useHuman = autoHuman(human, effectivePageUrl(page));
+        const url = await moveHistory(page, direction, steps, useHuman, humanOptions);
+        return withNavMeta(ok(`tabId=${page.tabId} ${direction}${steps > 1 ? " steps=" + steps : ""}`),
+          { url: url ?? page.url, navigated: true });
+      } catch (err) { return fail(err); }
+    },
+  );
+
+  server.registerTool(
+    "open_link_in_tab",
+    {
+      title: "Open link in a new tab",
+      description: "Resolve a locator or snapshot UID without clicking. Optionally hover first. Opens in the source container and in the background unless overridden.",
+      inputSchema: {
+        ...targetShape(), selector: z.string().min(1).optional(), uid: z.string().min(1).optional(),
+        active: z.boolean().optional(), container: z.string().min(1).optional(), human: z.boolean().optional(),
+        humanOptions: hoverShape.humanOptions.unwrap().omit({ holdMs: true }).extend(pauseOptions.shape).optional(),
+        timeoutMs: z.number().int().positive().optional(),
+      },
+    },
+    async ({ pageIdx, tabId, expectTabSet, selector, uid, active, container, human, humanOptions, timeoutMs }) => {
+      try {
+        if ((selector === undefined) === (uid === undefined))
+          throw new ZenToolError("BAD_INPUT", "provide exactly one of selector or uid");
+        const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
+        const useHuman = autoHuman(human, effectivePageUrl(page));
+        const { minMs, maxMs, ...hover } = humanOptions ?? {};
+        const { href } = await daemon.call<ResolveLinkResult>(Methods.DomResolveLink, {
+          tabId: page.tabId, ...(uid ? { uid } : { locator: toLocator(selector) }), timeoutMs,
+          ...(useHuman ? { human: humanOptions ? hover : true } : {}),
         });
-        const refreshed = await listPages(daemon);
-        const current = refreshed.find((item) => item.tabId === page.tabId);
-        return withNavMeta(ok(`tabId=${page.tabId} ${direction}`), {
-          url: current?.url ?? page.url,
-          navigated: true,
-        });
-      } catch (err) {
-        return fail(err);
-      }
+        // MAIN-world results are page-controlled.
+        if (typeof href !== "string" || !/^https?:\/\//i.test(href) || !URL.canParse(href))
+          throw new ZenToolError("BAD_INPUT", "link must have an HTTP(S) href");
+        const decision = container || !page.cookieStoreId ? await decideContainer(href, container) : undefined;
+        const store = decision ? decision.container?.cookieStoreId : page.cookieStoreId;
+        active = await agentMode.resolveTabActive({ url: href, nav, explicitActive: active });
+        if (useHuman && active) await sleep(planNavPause({ minMs, maxMs, seed: hover.seed }));
+        const result = await openTab(href, store, active);
+        noteSelection(page);
+        noteNavigation(result, href, "open_link_in_tab");
+        const reason = decision ? decisionLine(decision) : "source container " + (page.containerName ?? store);
+        return withNavMeta(ok(`new page tabId=${result.tabId} -> ${redactUrl(href)} from tabId=${page.tabId} (${reason})`),
+          { url: href, navigated: true });
+      } catch (err) { return fail(err); }
+    },
+  );
+
+  server.registerTool(
+    "revisit_page",
+    {
+      title: "Revisit a page",
+      description: "List session visits or revisit by URL substring. Auto tries back on the supplied tab, another open tab, then reopening a recorded visit. Omit url to go back or switch to the previous tab.",
+      inputSchema: {
+        ...targetShape(), ...navTiming, list: z.boolean().optional(), url: z.string().min(1).optional(),
+        mode: z.enum(["auto", "back", "tab", "reopen"]).optional(),
+        active: z.boolean().optional(), inCurrentTab: z.boolean().optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+      },
+    },
+    async ({ pageIdx, tabId, expectTabSet, list, url, mode = "auto", active, inCurrentTab, human, humanOptions, limit }) => {
+      try {
+        if (list && pageIdx === undefined && expectTabSet === undefined)
+          return ok(sessionNav.formatHistory({ tabId, limit }));
+        const page = tabId !== undefined || pageIdx !== undefined || expectTabSet !== undefined
+          ? await resolveTarget(daemon, { pageIdx, tabId, expectTabSet }) : undefined;
+        if (list) return ok(sessionNav.formatHistory({ tabId: page?.tabId, limit }));
+        const back = page && sessionNav.stepsBackTo(page.tabId, url);
+        if (mode === "back" || (mode === "auto" && back)) {
+          if (!page) throw new ZenToolError("BAD_INPUT", "back requires tabId or pageIdx");
+          if (!back && url) throw new ZenToolError("NOT_FOUND", "No matching entry in this tab's back history");
+          const steps = back?.steps ?? 1;
+          const useHuman = autoHuman(human, effectivePageUrl(page));
+          const destination = await moveHistory(page, "back", steps, useHuman, humanOptions) ?? back?.entry.url;
+          return withNavMeta(ok(`tabId=${page.tabId} back steps=${steps}${destination ? " -> " + redactUrl(destination) : ""}`),
+            { url: destination ?? page.url, navigated: true });
+        }
+        if (mode === "tab" || mode === "auto") {
+          const pages = await listPages(daemon, true);
+          const current = page?.tabId ?? pages.find(p => p.active)?.tabId;
+          const previous = sessionNav.previousTabId(current);
+          const target = url ? pages.find(p => p.tabId !== page?.tabId && effectivePageUrl(p).toLowerCase().includes(url.toLowerCase()))
+            : pages.find(p => p.tabId === previous);
+          if (target) {
+            const shown = effectivePageUrl(target);
+            if (autoHuman(human, shown)) await sleep(planNavPause(humanOptions));
+            await daemon.call(Methods.PagesSelect, { tabId: target.tabId });
+            noteSelection(target);
+            return withNavMeta(ok(`selected tabId=${target.tabId} -> ${redactUrl(shown)}`), { url: shown });
+          }
+          if (mode === "tab") throw new ZenToolError("NOT_FOUND", "No matching open tab");
+        }
+        const [visit] = sessionNav.findVisits({ url, limit: 1 });
+        if (!visit) throw new ZenToolError("NOT_FOUND", "No matching visit in session history");
+        let result: NewPageResult;
+        let reason: string;
+        if (inCurrentTab && page) {
+          await daemon.call(Methods.PagesNavigate, { tabId: page.tabId, url: visit.url });
+          noteSelection(page);
+          result = page;
+          reason = "current tab";
+        } else {
+          const decision = visit.cookieStoreId ? undefined : await decideContainer(visit.url);
+          active = await agentMode.resolveTabActive({ url: visit.url, nav, explicitActive: active });
+          if (autoHuman(human, visit.url) && active) await sleep(planNavPause(humanOptions));
+          result = await openTab(visit.url, visit.cookieStoreId ?? decision?.container?.cookieStoreId, active);
+          reason = decision ? decisionLine(decision) : "recorded container " + (visit.containerName ?? visit.cookieStoreId);
+        }
+        noteNavigation(result, visit.url, "revisit_page");
+        return withNavMeta(ok(`reopened tabId=${result.tabId} -> ${redactUrl(visit.url)} (${reason})`),
+          { url: visit.url, navigated: true });
+      } catch (err) { return fail(err); }
     },
   );
 
@@ -1497,21 +1810,16 @@ export function registerTools(
       inputSchema: {
         ...targetShape(),
         uid: z.string().describe("UID from take_snapshot"),
-        trusted: z.boolean().optional().describe(TRUSTED_DESCRIPTION),
+        ...humanClickShape,
+        trusted: z.boolean().optional().describe(trustedMouseDescription("click")),
       },
     },
-    async ({ pageIdx, tabId, expectTabSet, uid, trusted }) => {
+    async ({ pageIdx, tabId, expectTabSet, uid, ...opts }) => {
       try {
         const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
-        if (trusted) {
-          return ok(trustedText(`uid=${uid}`, await trustedClick(daemon, page.tabId, { uid })));
-        }
-        const r = await daemon.call<InteractionResult>(Methods.DomClick, {
-          tabId: page.tabId,
-          uid,
-          watchNetwork: !featureOff("network"),
-        });
-        return okWithFeedback(`clicked uid=${uid} on tabId=${page.tabId}`, r, { click: true });
+        const human = autoHuman(opts.human, effectivePageUrl(page));
+        const resolution = await interaction(page, "click", opts.trusted);
+        return await mouseAction(resolution, sessionNav, daemon, page, { uid }, `uid=${uid}`, "click", { ...opts, human });
       } catch (err) {
         return fail(err);
       }
@@ -1522,20 +1830,19 @@ export function registerTools(
     "hover_by_uid",
     {
       title: "Hover by UID",
-      description: "Dispatch mouseover + mouseenter on the element at UID. Synthetic, so it does not put the element in the CSS :hover state; only menus opened by JS listeners respond.",
+      description: "Dispatch mouseover + mouseenter on the element at UID. Synthetic by default. Use trusted for CSS :hover.",
       inputSchema: {
         ...targetShape(),
+        ...hoverShape,
         uid: z.string(),
       },
     },
-    async ({ pageIdx, tabId, expectTabSet, uid }) => {
+    async ({ pageIdx, tabId, expectTabSet, uid, ...opts }) => {
       try {
         const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
-        const r = await daemon.call<InteractionResult>(Methods.DomHover, {
-          tabId: page.tabId,
-          uid,
-        });
-        return okWithFeedback(`hovered uid=${uid} on tabId=${page.tabId}`, r);
+        const human = autoHuman(opts.human, effectivePageUrl(page));
+        const resolution = await interaction(page, "hover", opts.trusted);
+        return await mouseAction(resolution, sessionNav, daemon, page, { uid }, `uid=${uid}`, "hover", { ...opts, human });
       } catch (err) {
         return fail(err);
       }
@@ -1562,7 +1869,7 @@ export function registerTools(
           uid,
           value,
         });
-        return okWithFeedback(`filled uid=${uid} on tabId=${page.tabId}`, r);
+        return okWithFeedback(sessionNav, page, `filled uid=${uid} on tabId=${page.tabId}`, r);
       } catch (err) {
         return fail(err);
       }
@@ -1587,7 +1894,7 @@ export function registerTools(
           tabId: page.tabId,
           fields,
         });
-        return okWithFeedback(`filled ${fields.length} fields on tabId=${page.tabId}`, r);
+        return okWithFeedback(sessionNav, page, `filled ${fields.length} fields on tabId=${page.tabId}`, r);
       } catch (err) {
         return fail(err);
       }
@@ -1614,7 +1921,7 @@ export function registerTools(
           fromUid,
           toUid,
         });
-        return okWithFeedback(`dragged ${fromUid} -> ${toUid} on tabId=${page.tabId}`, r);
+        return okWithFeedback(sessionNav, page, `dragged ${fromUid} -> ${toUid} on tabId=${page.tabId}`, r);
       } catch (err) {
         return fail(err);
       }
@@ -1759,6 +2066,9 @@ export function registerTools(
         ...targetShape(),
         format: z.enum(["jpeg", "png"]).optional(),
         quality: z.number().int().min(0).max(100).optional(),
+        ocr: z.boolean().optional().describe(
+          "Read visible text locally with macOS Vision. Returns text only. No clicking, scrolling or clipboard. Avoid sensitive pages. Incompatible with diff.",
+        ),
         ...(featureOff("screenshot_diff")
           ? {}
           : {
@@ -1771,13 +2081,14 @@ export function registerTools(
             }),
       },
     },
-    async ({ pageIdx, tabId, expectTabSet, format, quality, diff }: { pageIdx?: number; tabId?: number; expectTabSet?: string; format?: "jpeg" | "png"; quality?: number; diff?: boolean }) => {
+    async ({ pageIdx, tabId, expectTabSet, format, quality, diff, ocr }: { pageIdx?: number; tabId?: number; expectTabSet?: string; format?: "jpeg" | "png"; quality?: number; diff?: boolean; ocr?: boolean }) => {
       try {
         const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
         const params: { tabId: number; format?: "jpeg" | "png"; quality?: number } = {
           tabId: page.tabId,
         };
-        if (diff) format = "png";
+        if (ocr && diff) throw new Error("Choose either ocr or diff.");
+        if (diff || ocr) format = "png";
         if (format) params.format = format;
         if (typeof quality === "number") params.quality = quality;
         const r = await daemon.call<ScreenshotPageResult>(Methods.PagesScreenshot, {
@@ -1793,6 +2104,13 @@ export function registerTools(
               : r.masked > 0
                 ? ` - ${r.masked} credential-shaped string${r.masked === 1 ? "" : "s"} masked in the page for the capture`
                 : "";
+        if (ocr) {
+          if (typeof r.masked !== "number" || r.maskSkipped) {
+            throw new Error("OCR requires a capture with credential masking enabled.");
+          }
+          const text = await viewportText(Buffer.from(base64, "base64"));
+          return ok(`Visible text from tabId=${r.tabId} (OCR, may contain errors)${maskNote}\n${text || "[no text recognized]"}`);
+        }
         if (diff) {
           const raw = Buffer.from(base64, "base64");
           const cur: DiffCapture = { img: decodePng(raw), at: Date.now() };
@@ -2182,23 +2500,57 @@ export function registerTools(
         ...targetShape(),
         selector: z.string(),
         timeoutMs: z.number().int().positive().optional(),
-        trusted: z.boolean().optional().describe(TRUSTED_DESCRIPTION),
+        ...humanClickShape,
+        trusted: z.boolean().optional().describe(trustedMouseDescription("click")),
       },
     },
-    async ({ pageIdx, tabId, expectTabSet, selector, timeoutMs, trusted }) => {
+    async ({ pageIdx, tabId, expectTabSet, selector, timeoutMs, ...opts }) => {
       try {
         const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
-        const locator = toLocator(selector);
-        if (trusted) {
-          return ok(trustedText(selector, await trustedClick(daemon, page.tabId, { locator }, timeoutMs)));
+        const human = autoHuman(opts.human, effectivePageUrl(page));
+        const resolution = await interaction(page, "click", opts.trusted);
+        return await mouseAction(resolution, sessionNav, daemon, page, { locator: toLocator(selector) }, selector, "click", { ...opts, human }, timeoutMs);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "move_mouse",
+    {
+      title: "Move mouse",
+      description: "Move without clicking along a curved path to a locator, snapshot uid, or viewport x/y in CSS pixels. Synthetic events reach JS listeners but do not set CSS :hover. Seed repeats the path for the same start and destination.",
+      inputSchema: {
+        ...targetShape(),
+        selector: z.string().trim().min(1).optional(),
+        uid: z.string().trim().min(1).optional(),
+        x: z.number().finite().nonnegative().optional(),
+        y: z.number().finite().nonnegative().optional(),
+        durationMs: z.number().int().min(0).max(5000).optional(),
+        steps: z.number().int().min(1).max(512).optional(),
+        curvature: z.number().min(0).max(1).optional().describe("Bend as a fraction of travel distance"),
+        jitter: z.number().min(0).max(20).optional().describe("Tremor in CSS pixels"),
+        overshoot: z.boolean().optional(),
+        seed: z.number().int().optional(),
+        timeoutMs: z.number().int().positive().max(9000).optional(),
+        trusted: z.boolean().optional().describe(trustedMouseDescription("move")),
+      },
+    },
+    async ({ pageIdx, tabId, expectTabSet, selector, uid, x, y, trusted, ...opts }) => {
+      try {
+        if ((x === undefined) !== (y === undefined) ||
+            [selector, uid, x].filter(value => value !== undefined).length !== 1) {
+          throw new ZenToolError("BAD_INPUT", "Provide exactly one target: selector, uid, or both x and y.");
         }
-        const r = await daemon.call<InteractionResult>(Methods.DomClickByLocator, {
-          tabId: page.tabId,
-          locator,
-          watchNetwork: !featureOff("network"),
-          ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
-        });
-        return okWithFeedback(`clicked ${selector}`, r, { click: true });
+        const target = selector ? { locator: toLocator(selector) } : uid ? { uid } : { x: x!, y: y! };
+        const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
+        const { useTrusted, note, ...continuity } = await interaction(page, "move", trusted);
+        const r = useTrusted
+          ? await trustedMoveMouse(daemon, page.tabId, target, { ...opts, ...continuity })
+          : await daemon.call<MoveMouseResult>(Methods.DomMoveMouse, { tabId: page.tabId, ...target, ...opts });
+        const { from, to, steps, durationMs, matchedTag } = r;
+        return okWithFeedback(sessionNav, page, `moved mouse on tabId=${page.tabId} ${JSON.stringify({ from, to, steps, durationMs, matchedTag })}` + noteLine(note), r);
       } catch (err) {
         return fail(err);
       }
@@ -2209,23 +2561,20 @@ export function registerTools(
     "hover",
     {
       title: "Hover by locator",
-      description: "Dispatch mouseover/mouseenter on the first element matching the locator. Synthetic, so it does not put the element in the CSS :hover state; only menus opened by JS listeners respond.",
+      description: "Dispatch mouseover/mouseenter on the first element matching the locator. Synthetic by default. Use trusted for CSS :hover.",
       inputSchema: {
         ...targetShape(),
+        ...hoverShape,
         selector: z.string(),
         timeoutMs: z.number().int().positive().optional(),
       },
     },
-    async ({ pageIdx, tabId, expectTabSet, selector, timeoutMs }) => {
+    async ({ pageIdx, tabId, expectTabSet, selector, timeoutMs, ...opts }) => {
       try {
         const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
-        const locator = toLocator(selector);
-        const r = await daemon.call<InteractionResult>(Methods.DomHoverByLocator, {
-          tabId: page.tabId,
-          locator,
-          ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
-        });
-        return okWithFeedback(`hovered ${selector}`, r);
+        const human = autoHuman(opts.human, effectivePageUrl(page));
+        const resolution = await interaction(page, "hover", opts.trusted);
+        return await mouseAction(resolution, sessionNav, daemon, page, { locator: toLocator(selector) }, selector, "hover", { ...opts, human }, timeoutMs);
       } catch (err) {
         return fail(err);
       }
@@ -2237,25 +2586,36 @@ export function registerTools(
     {
       title: "Fill by locator",
       description:
-        "Set the value of an input/textarea/contenteditable matched by the locator. Dispatches input + change.",
+        "Set the value of an input/textarea/contenteditable matched by the locator. Dispatches input + change. On configured social/careful sites, defaults to human-like key-by-key typing with typos and corrections (pass human: false for instant value-set).",
       inputSchema: {
         ...targetShape(),
         selector: z.string(),
         value: z.string(),
+        human: z.boolean().optional().describe("Type key-by-key with human cadence and typo corrections instead of instant value-set. Defaults to true on social/careful sites."),
         timeoutMs: z.number().int().positive().optional(),
       },
     },
-    async ({ pageIdx, tabId, expectTabSet, selector, value, timeoutMs }) => {
+    async ({ pageIdx, tabId, expectTabSet, selector, value, human, timeoutMs }) => {
       try {
         const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
         const locator = toLocator(selector);
+        if (value.length > 0 && autoHuman(human, effectivePageUrl(page))) {
+          const { useTrusted, note, ...continuity } = await interaction(page, "type");
+          if (useTrusted) {
+            await trustedType(daemon, page.tabId, { locator }, value, {
+              ...continuity, human: true, clearFirst: true, timeoutMs,
+            });
+            return ok(`trusted filled ${selector}`);
+          }
+          return await runHumanType(page, locator, selector, value, { clearFirst: true, timeoutMs, note });
+        }
         const r = await daemon.call<InteractionResult>(Methods.DomFillByLocator, {
           tabId: page.tabId,
           locator,
           value,
           ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
         });
-        return okWithFeedback(`filled ${selector}`, r);
+        return okWithFeedback(sessionNav, page, `filled ${selector}`, r);
       } catch (err) {
         return fail(err);
       }
@@ -2301,7 +2661,9 @@ export function registerTools(
             ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
           });
           return scrubSecretValue(
-            okWithFeedback(`filled ${selector} with secret ${secret} (${value.length} chars)`, r),
+            // Never retain page-controlled feedback containing the filled credential.
+            okWithFeedback(r.feedback?.url?.includes(value) || r.feedback?.title?.includes(value) ? undefined : sessionNav,
+              page, `filled ${selector} with secret ${secret} (${value.length} chars)`, r),
             value,
           );
         } catch (err) {
@@ -2324,15 +2686,36 @@ export function registerTools(
         ...targetShape(),
         selector: z.string(),
         text: z.string(),
+        human: z.boolean().optional().describe("Type with human-like variable cadence, occasional adjacent-key typos, and Backspace corrections."),
+        humanOptions: z.object({
+          wpm: z.number().positive().optional(),
+          typoRate: z.number().optional(),
+          pauseRate: z.number().optional(),
+          clickFirst: z.boolean().optional(),
+          seed: z.number().int().optional(),
+        }).optional(),
+        trusted: z.boolean().optional().describe(TRUSTED_DESCRIPTION.type),
         delayMs: z.number().int().nonnegative().optional(),
         clearFirst: z.boolean().optional(),
         timeoutMs: z.number().int().positive().optional(),
       },
     },
-    async ({ pageIdx, tabId, expectTabSet, selector, text, delayMs, clearFirst, timeoutMs }) => {
+    async ({ pageIdx, tabId, expectTabSet, selector, text, human, humanOptions, trusted, delayMs, clearFirst, timeoutMs }) => {
       try {
         const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
         const locator = toLocator(selector);
+        const useHuman = autoHuman(human, effectivePageUrl(page));
+        const { useTrusted, note, ...continuity } = await interaction(page, "type", trusted);
+        if (useTrusted) {
+          const result = await trustedType(daemon, page.tabId, { locator }, text, {
+            ...continuity, human: useHuman ? (humanOptions ?? true) : false, delayMs, clearFirst, timeoutMs,
+          });
+          const { chars, keystrokes, typos } = result.typing;
+          return ok(`trusted typed ${chars} chars into ${selector} (${keystrokes} keystrokes, ${typos} typos corrected)`);
+        }
+        if (useHuman) {
+          return await runHumanType(page, locator, selector, text, { humanOptions, clearFirst, timeoutMs, note });
+        }
         const r = await daemon.call<InteractionResult>(Methods.DomTypeByLocator, {
           tabId: page.tabId,
           locator,
@@ -2341,7 +2724,7 @@ export function registerTools(
           ...(typeof clearFirst === "boolean" ? { clearFirst } : {}),
           ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
         });
-        return okWithFeedback(`typed ${text.length} chars into ${selector}`, r);
+        return okWithFeedback(sessionNav, page, `typed ${text.length} chars into ${selector}` + noteLine(note), r);
       } catch (err) {
         return fail(err);
       }
@@ -2370,7 +2753,7 @@ export function registerTools(
           to: toLocator(to),
           ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
         });
-        return okWithFeedback(`dragged ${from} -> ${to}`, r);
+        return okWithFeedback(sessionNav, page, `dragged ${from} -> ${to}`, r);
       } catch (err) {
         return fail(err);
       }
@@ -2389,18 +2772,21 @@ export function registerTools(
         by: z.enum(["value", "label", "index"]),
         value: z.string(),
         timeoutMs: z.number().int().positive().optional(),
-        trusted: z.boolean().optional().describe(TRUSTED_DESCRIPTION),
+        trusted: z.boolean().optional().describe(trustedMouseDescription("click")),
       },
     },
     async ({ pageIdx, tabId, expectTabSet, selector, by, value, timeoutMs, trusted }) => {
       try {
         const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
         const locator = toLocator(selector);
-        if (trusted) {
+        // Only an explicit trusted:true makes select_option real OS input: agent mode never
+        // promotes it, because a real click opens a native popup the follow-up can't reach.
+        const { useTrusted, note, ...continuity } = await interaction(page, "click", trusted === true);
+        if (useTrusted) {
           if (by === "index") {
             throw new ZenToolError("BAD_INPUT", "trusted select_option takes by=label or by=value, not index");
           }
-          await trustedClick(daemon, page.tabId, { locator }, timeoutMs);
+          await trustedClick(daemon, page.tabId, { locator }, timeoutMs, continuity);
           const lit = xpathLiteral(value);
           const option: LocatorSpec = {
             kind: "xpath",
@@ -2409,7 +2795,7 @@ export function registerTools(
                 ? `//*[@role='option'][normalize-space(.)=${lit}]`
                 : `//*[@role='option'][@data-value=${lit}]`,
           };
-          const r = await trustedClick(daemon, page.tabId, { locator: option }, timeoutMs ?? 3_000);
+          const r = await trustedClick(daemon, page.tabId, { locator: option }, timeoutMs ?? 3_000, continuity);
           return ok(trustedText(`option ${by}="${value}" in ${selector}`, r));
         }
         const r = await daemon.call<SelectOptionResult>(Methods.DomSelectOptionByLocator, {
@@ -2434,8 +2820,8 @@ export function registerTools(
             `No <option> matched by=${by} value=${value}`,
           );
         }
-        return okWithFeedback(
-          `selected "${r.label ?? ""}" (value="${r.value ?? ""}") in ${selector}`,
+        return okWithFeedback(sessionNav, page,
+          `selected "${r.label ?? ""}" (value="${r.value ?? ""}") in ${selector}` + noteLine(note),
           { tabId: page.tabId, feedback: r.feedback },
         );
       } catch (err) {
@@ -2487,7 +2873,10 @@ export function registerTools(
     async ({ pageIdx, tabId, expectTabSet, keys, selector, timeoutMs, trusted }) => {
       try {
         const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
-        if (trusted) {
+        // Only an explicit trusted:true makes press_key real OS input: agent mode never promotes
+        // it, since a real Cmd+W / Cmd+H acts on the user's browser, not on the page.
+        const { useTrusted, note, ...continuity } = await interaction(page, "key", trusted === true);
+        if (useTrusted) {
           const parts = keys.split("+").map((k: string) => k.trim()).filter(Boolean);
           const key = parts.pop() ?? "";
           const r = await trustedKey(
@@ -2496,7 +2885,7 @@ export function registerTools(
             key,
             parts,
             selector ? { locator: toLocator(selector) } : undefined,
-            timeoutMs,
+            timeoutMs, continuity,
           );
           return ok(`trusted key ${keys}${selector ? ` on ${selector}` : ""}; page: ${r.url}${r.restoredFocus ? " (focus handed back)" : ""}`);
         }
@@ -2509,7 +2898,71 @@ export function registerTools(
           keys,
           ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
         });
-        return okWithFeedback(`pressed ${keys}${selector ? ` on ${selector}` : ""}`, r);
+        return okWithFeedback(sessionNav, page, `pressed ${keys}${selector ? ` on ${selector}` : ""}` + noteLine(note), r);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "reading_pause",
+    {
+      title: "Pause to read",
+      description: "Pause based on visible words in the viewport or a target, with optional synthetic cursor movement. Supply words and idleMovement=false to skip measurement.",
+      inputSchema: {
+        ...targetShape(),
+        selector: z.string().min(1).optional(),
+        uid: z.string().min(1).optional(),
+        mode: z.enum(["skim", "normal", "careful"]).optional(),
+        wpm: z.number().positive().optional(),
+        words: z.number().int().nonnegative().optional(),
+        minMs: z.number().int().nonnegative().optional(),
+        maxMs: z.number().int().nonnegative().optional(),
+        idleMovement: z.boolean().optional(),
+        seed: z.number().int().optional(),
+        timeoutMs: z.number().int().positive().optional().describe("Locator wait, capped at 12000 ms."),
+      },
+    },
+    async ({ pageIdx, tabId, expectTabSet, selector, uid, timeoutMs, ...opts }) => {
+      try {
+        if (selector && uid) throw new Error("Provide either selector or uid, not both");
+        const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
+        const stats = opts.words !== undefined && opts.idleMovement === false
+          ? { words: opts.words }
+          : await daemon.call<ViewportReadingStatsResult>(Methods.DomViewportReadingStats, {
+              tabId: page.tabId, uid, locator: selector ? toLocator(selector) : undefined, timeoutMs,
+            });
+        const plan = planReadingPause(stats, opts);
+        const start = performance.now();
+        const drift = plan.segments.some(seg => seg.kind === "drift")
+          ? await interaction(page, "move").catch(() => null) : null;
+        let drifts = 0;
+        for (const seg of plan.segments) {
+          const end = performance.now() + (seg.kind === "wait" ? seg.ms : seg.durationMs);
+          if (seg.kind === "drift" && drift) {
+            try {
+              const motion = { durationMs: seg.durationMs, overshoot: false, seed: opts.seed };
+              if (drift.useTrusted) {
+                await trustedMoveMouse(daemon, page.tabId, seg.to, {
+                  ...motion, keepCursor: drift.keepCursor, keepFront: drift.keepFront, tracker: drift.tracker,
+                });
+              } else {
+                await daemon.call(Methods.DomMoveMouse, { tabId: page.tabId, ...seg.to, ...motion });
+              }
+              drifts++;
+            } catch {
+              // Navigation can interrupt a drift. Still spend the remaining time reading.
+            }
+          }
+          while (performance.now() < end) {
+            await new Promise(resolve => setTimeout(resolve, Math.min(2147483647, end - performance.now())));
+          }
+        }
+        return ok(
+          `reading pause tabId=${page.tabId} mode=${plan.mode} words=${plan.words} effectiveWpm=${plan.effectiveWpm} ` +
+          `planned=${plan.totalMs}ms elapsed=${Math.round(performance.now() - start)}ms drifts=${drifts}` + noteLine(drift?.note),
+        );
       } catch (err) {
         return fail(err);
       }
@@ -2524,6 +2977,18 @@ export function registerTools(
         "Scroll a page by pixels, by pages, or to a locator/UID. Returns the new scroll position and edge flags.",
       inputSchema: {
         ...targetShape(),
+        trusted: z.boolean().optional().describe("Bring Zen forward and move the cursor to send real macOS wheel events. Requires Accessibility and an unlocked screen."),
+        keepFront: z.boolean().optional().describe("Leave Zen in front after a trusted scroll."),
+        human: z.boolean().optional().describe("Scroll with variable wheel speed, mid-scroll reading pauses, and occasional upward scroll-back."),
+        humanOptions: z.object({
+          speed: z.enum(["slow", "normal", "fast"]).optional(),
+          readPauses: z.boolean().optional(),
+          pauseMinMs: z.number().int().nonnegative().optional(),
+          pauseMaxMs: z.number().int().nonnegative().optional(),
+          backtrack: z.boolean().optional(),
+          backtrackChance: z.number().min(0).max(1).optional(),
+          seed: z.number().int().optional(),
+        }).optional(),
         x: z.number().optional().describe("Horizontal pixel delta."),
         y: z.number().optional().describe("Vertical pixel delta."),
         pages: z.number().optional().describe("Vertical page delta, where 1 is one viewport."),
@@ -2532,7 +2997,7 @@ export function registerTools(
         timeoutMs: z.number().int().positive().optional(),
       },
     },
-    async ({ pageIdx, tabId, expectTabSet, x, y, pages, selector, uid, timeoutMs }) => {
+    async ({ pageIdx, tabId, expectTabSet, x, y, pages, selector, uid, timeoutMs, human, humanOptions, trusted, keepFront }) => {
       try {
         const page = await resolveTarget(daemon, { pageIdx, tabId, expectTabSet });
         const params: {
@@ -2550,9 +3015,44 @@ export function registerTools(
         if (selector) params.locator = toLocator(selector);
         if (uid) params.uid = uid;
         if (typeof timeoutMs === "number") params.timeoutMs = timeoutMs;
+        const useHuman = autoHuman(human, effectivePageUrl(page));
+        const { useTrusted, note, ...continuity } = await interaction(page, "scroll", trusted);
+        if (useTrusted) {
+          const r = await trustedScroll(daemon, page.tabId, { ...params, human: useHuman, humanOptions, ...continuity, keepFront: keepFront ?? continuity.keepFront });
+          return ok(
+            `scroll tabId=${r.tabId} x=${Math.round(r.x)} y=${Math.round(r.y)} atTop=${r.atTop} atBottom=${r.atBottom} ` +
+            `atLeft=${r.atLeft} atRight=${r.atRight} trusted${useHuman ? " human" : ""} bursts=${r.bursts} ` +
+            `pauses=${r.pauses} backtracks=${r.backtracks} restoredFocus=${r.restoredFocus}`,
+          );
+        }
+        if (useHuman) {
+          let r = await daemon.call<ScrollResult>(Methods.DomScroll, { ...params, measureOnly: true });
+          if (!r.targetDelta) throw new Error("Human scrolling requires an updated extension");
+          const { dx, dy } = r.targetDelta;
+          const plan = planHumanScroll(dx, dy, humanOptions);
+          let bursts = 0, pauses = 0, backtracks = 0;
+          for (const step of plan.steps) {
+            if (step.kind === "pause") {
+              // Reading time must never consume an extension or daemon RPC timeout.
+              await new Promise(resolve => setTimeout(resolve, step.ms));
+              pauses++;
+              continue;
+            }
+            r = await daemon.call<ScrollResult>(Methods.DomScroll, {
+              tabId: page.tabId, ...(uid && { uid }), ticks: step.ticks,
+            });
+            bursts++;
+            if (step.isBacktrack) backtracks++;
+            if (!step.isBacktrack && ((step.dy > 0 && r.atBottom) || (step.dy < 0 && r.atTop))) break;
+          }
+          return ok(
+            `scroll tabId=${r.tabId} x=${Math.round(r.x)} y=${Math.round(r.y)} atTop=${r.atTop} atBottom=${r.atBottom} ` +
+            `atLeft=${r.atLeft} atRight=${r.atRight} human bursts=${bursts} pauses=${pauses} backtracks=${backtracks}` + noteLine(note),
+          );
+        }
         const r = await daemon.call<ScrollResult>(Methods.DomScroll, params);
         return ok(
-          `scroll tabId=${r.tabId} x=${Math.round(r.x)} y=${Math.round(r.y)} atTop=${r.atTop} atBottom=${r.atBottom}`,
+          `scroll tabId=${r.tabId} x=${Math.round(r.x)} y=${Math.round(r.y)} atTop=${r.atTop} atBottom=${r.atBottom}` + noteLine(note),
         );
       } catch (err) {
         return fail(err);
@@ -2776,6 +3276,7 @@ export function registerTools(
           `mcp.server: ${identity.name} ${identity.version}`,
           `mcp.daemonUrl: ${identity.daemonUrl}`,
           `mcp.scope: ${scope.current ? `${scope.current.name} (${scope.current.cookieStoreId})` : scope.requestedName ? `${scope.requestedName} (pending resolution)` : "(none)"}${scope.source ? ` from ${scope.source}` : ""}`,
+          `mcp.agentMode: ${agentMode.summaryLine()}`,
           `mcp.containerRoutes: ${routeSummaryLine(routes)}`,
           `extension.id: ${r.extensionId}`,
           `extension.version: ${r.extensionVersion}`,

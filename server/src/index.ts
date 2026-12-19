@@ -2,6 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { readFileSync } from "node:fs";
+import { AgentModeController, loadAgentModeConfig } from "./agent-mode.js";
 import { parseArgs } from "./cli.js";
 import { DaemonClient, RpcError } from "./daemon-client.js";
 import { type ScopeRef, applySessionDefault, containerInstructions, registerTools } from "./tools.js";
@@ -76,7 +77,7 @@ async function main(): Promise<void> {
     name: SERVER_NAME,
     version: SERVER_VERSION,
     daemonUrl: url,
-  }, nav);
+  }, nav, new AgentModeController(loadAgentModeConfig(opts.agentMode, logStderr)));
 
   const transport = new StdioServerTransport();
   await server.connect(transport);

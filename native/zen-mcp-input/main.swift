@@ -1,4 +1,7 @@
-// zen-mcp-input: posts ONE real (OS-level, isTrusted) mouse click into Zen.
+// zen-mcp-input: opt-in OS-level input for Zen.
+//   zen-mcp-input scroll --x --y --dpr --ticks-json <ticks> --expect-bundle [--restore-pid <pid>] [--keep-cursor]
+//   zen-mcp-input cursor --x --y --dpr (cursor in destination CSS coordinates)
+//   zen-mcp-input move --path-json <waypoints> --dpr --expect-bundle [--restore-pid <pid>] [--keep-cursor]
 //
 // The opt-in `trusted: true` path of click / click_by_uid / select_option runs this. Every
 // other zen-mcp input is synthetic; see docs/limitations.md § Trusted input.
@@ -26,7 +29,7 @@
 // Safety, checked immediately before posting, refusing on any miss:
 //   - the frontmost app is --expect-bundle
 //   - the topmost on-screen window under the point belongs to that app
-// The cursor is put back where it was afterwards, and --restore-pid re-activates the app
+// Unless --keep-cursor is set, the cursor is put back afterwards, and --restore-pid re-activates the app
 // that was in front before zen-mcp brought Zen forward.
 //
 // Accessibility: TCC attributes an event poster to its "responsible" process, which for a
@@ -84,6 +87,7 @@ guard let command = argv.first else {
 var i = 1
 while i < argv.count {
     let k = argv[i]
+    if k == "--keep-cursor" { args["keep-cursor"] = "1"; i += 1; continue }
     if k.hasPrefix("--"), i + 1 < argv.count { args[String(k.dropFirst(2))] = argv[i + 1]; i += 2 } else { i += 1 }
 }
 
@@ -99,21 +103,32 @@ func screenLocked() -> Bool {
     return (s["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
 }
 
+func displayBounds(_ screen: NSScreen) -> CGRect {
+    let frame = screen.frame
+    return CGRect(x: frame.minX, y: (NSScreen.screens.first?.frame.height ?? 0) - frame.maxY,
+                  width: frame.width, height: frame.height)
+}
+
 if command == "front" {
     let app = frontmost()
-    emit(["bundleId": app?.bundleIdentifier ?? "", "pid": Int(app?.processIdentifier ?? 0), "locked": screenLocked()])
+    let idle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: CGEventType(rawValue: ~0)!)
+    var state: [String: Any] = ["bundleId": app?.bundleIdentifier ?? "", "pid": Int(app?.processIdentifier ?? 0),
+                                "locked": screenLocked(), "idleSeconds": idle]
+    if let loc = CGEvent(source: nil)?.location {
+        let screen = NSScreen.screens.first { displayBounds($0).contains(loc) }
+        state["cursor"] = ["x": loc.x, "y": loc.y]
+        state["cursorScale"] = Double(screen?.backingScaleFactor ?? 1)
+    }
+    emit(state)
     exit(0)
 }
 
 // CSS px (screen) -> points, on the screen that contains the point. Same rule as click.
 func cssToPoints(_ x: Double, _ y: Double, _ dpr: Double) -> (CGPoint, Double)? {
-    let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
     for screen in NSScreen.screens {
         let s = Double(screen.backingScaleFactor)
         let p = CGPoint(x: x * dpr / s, y: y * dpr / s)
-        let f = screen.frame
-        let topLeft = CGRect(x: f.minX, y: primaryHeight - f.maxY, width: f.width, height: f.height)
-        if topLeft.contains(p) { return (p, s) }
+        if displayBounds(screen).contains(p) { return (p, s) }
     }
     return nil
 }
@@ -169,7 +184,16 @@ if command == "capture" {
     exit(0)
 }
 
-guard command == "click" || command == "key", let expect = args["expect-bundle"] else {
+if command == "cursor" {
+    guard let x = Double(args["x"] ?? ""), let y = Double(args["y"] ?? ""),
+          let dpr = Double(args["dpr"] ?? ""), dpr > 0,
+          let (_, scale) = cssToPoints(x, y, dpr), let cursor = CGEvent(source: nil)?.location
+    else { refuse("point_offscreen") }
+    emit(["ok": true, "x": cursor.x * scale / dpr, "y": cursor.y * scale / dpr])
+    exit(0)
+}
+
+guard command == "scroll" || command == "type" || command == "click" || command == "key" || command == "move", let expect = args["expect-bundle"] else {
     FileHandle.standardError.write("unknown command, or --expect-bundle missing\n".data(using: .utf8)!)
     exit(2)
 }
@@ -191,6 +215,70 @@ func handBackFocus(from front: NSRunningApplication) -> Bool {
     return app.activate()
 }
 
+let chars: [Character: CGKeyCode] = [
+    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11,
+    "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21,
+    "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, "o": 31,
+    "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42,
+    ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50,
+]
+
+// --actions-json - reads stdin so typed text never needs to appear in argv.
+if command == "type" {
+    struct Action: Decodable {
+        let kind: String
+        let ch: String?
+        let delayMs: Int
+    }
+    guard let raw = args["actions-json"], expect == "app.zen-browser.zen" else { refuse("invalid_arguments") }
+    let data = raw == "-" ? FileHandle.standardInput.readDataToEndOfFile() : Data(raw.utf8)
+    guard let actions = try? JSONDecoder().decode([Action].self, from: data),
+          actions.allSatisfy({ $0.delayMs >= 0 && ($0.kind == "backspace" ||
+            ($0.kind == "char" && $0.ch?.unicodeScalars.count == 1)) }) else { refuse("invalid_actions") }
+    guard let front = frontmost(), front.bundleIdentifier == expect else { refuse("wrong_frontmost_app") }
+    let source = CGEventSource(stateID: .hidSystemState)
+    let shifted = Dictionary(uniqueKeysWithValues: zip("~!@#$%^&*()_+{}|:\"<>?", "`1234567890-=[]\\;',./"))
+    func checkFocus() {
+        guard !screenLocked(), frontmost()?.processIdentifier == front.processIdentifier else { refuse("focus_lost") }
+    }
+    func stroke(_ code: CGKeyCode, _ flags: CGEventFlags = [], _ text: String? = nil) {
+        checkFocus()
+        for down in [true, false] {
+            guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
+                else { refuse("event_failed") }
+            event.flags = flags
+            if let text = text {
+                Array(text.utf16).withUnsafeBufferPointer {
+                    event.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress!)
+                }
+            }
+            event.post(tap: .cghidEventTap)
+        }
+    }
+    if args["clear-first"] == "1" {
+        stroke(0, .maskCommand)
+        usleep(50000)
+        stroke(51)
+    }
+    for action in actions {
+        var remaining = action.delayMs
+        while remaining > 0 {
+            let step = min(remaining, 100)
+            usleep(useconds_t(step * 1000))
+            remaining -= step
+            if remaining > 0 { checkFocus() }
+        }
+        if action.kind == "backspace" { stroke(51); continue }
+        let text = action.ch!
+        let ch = text.first!
+        let base = shifted[ch] ?? text.lowercased().first!
+        let code = ch == " " ? 49 : (chars[base] ?? 0)
+        stroke(code, shifted[ch] != nil || (ch.isASCII && ch.isUppercase) ? .maskShift : [], text)
+    }
+    emit(["ok": true, "restoredFocus": handBackFocus(from: front)])
+    exit(0)
+}
+
 if command == "key" {
     // US-layout virtual key codes. Named keys first, then single characters.
     let named: [String: CGKeyCode] = [
@@ -198,13 +286,6 @@ if command == "key" {
         "backspace": 51, "delete": 117, "arrowup": 126, "up": 126, "arrowdown": 125, "down": 125,
         "arrowleft": 123, "left": 123, "arrowright": 124, "right": 124, "home": 115, "end": 119,
         "pageup": 116, "pagedown": 121,
-    ]
-    let chars: [Character: CGKeyCode] = [
-        "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11,
-        "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21,
-        "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, "o": 31,
-        "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42,
-        ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50,
     ]
     let name = (args["key"] ?? "").lowercased()
     guard let code = named[name] ?? (name.count == 1 ? chars[name.first!] : nil) else {
@@ -239,24 +320,53 @@ if command == "key" {
     exit(0)
 }
 
-guard let xs = args["x"], let ys = args["y"], let x = Double(xs), let y = Double(ys),
-      let dpr = Double(args["dpr"] ?? ""), dpr > 0 else {
-    FileHandle.standardError.write("click needs --x --y --dpr\n".data(using: .utf8)!)
-    exit(2)
+struct Waypoint: Decodable {
+    let x, y, delayMs: Double
 }
 
-// CSS px -> points. Pick the screen whose (points) frame contains the converted point.
-// Screen frames are bottom-left origin; CG event space is top-left of the primary screen.
-let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-var point: CGPoint? = nil
-for screen in NSScreen.screens {
-    let s = Double(screen.backingScaleFactor)
-    let p = CGPoint(x: x * dpr / s, y: y * dpr / s)
-    let f = screen.frame
-    let topLeft = CGRect(x: f.minX, y: primaryHeight - f.maxY, width: f.width, height: f.height)
-    if topLeft.contains(p) { point = p; break }
+guard let dpr = Double(args["dpr"] ?? ""), dpr > 0 else { refuse("invalid_dpr") }
+var path: [(CGPoint, useconds_t)] = []
+let target: CGPoint
+let hold = Int(args["hold-ms"] ?? "60") ?? -1
+let dwell = Int(args["dwell-ms"] ?? "40") ?? -1
+guard (0...1000).contains(hold), (0...1000).contains(dwell) else { refuse("invalid_timing") }
+if command == "move" || (command == "click" && args["path"] != nil) {
+    let steps: [Waypoint]
+    if command == "click" {
+        steps = (args["path"] ?? "").split(separator: ";").map { item in
+            let fields = item.split(separator: ",", omittingEmptySubsequences: false)
+            guard fields.count == 3, let x = Double(fields[0]), let y = Double(fields[1]),
+                  let delay = Double(fields[2]) else { refuse("invalid_path") }
+            return Waypoint(x: x, y: y, delayMs: delay)
+        }
+        guard let end = steps.last, Double(args["x"] ?? "") == end.x,
+              Double(args["y"] ?? "") == end.y else { refuse("invalid_path") }
+    } else {
+        guard let data = args["path-json"]?.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([Waypoint].self, from: data)
+        else { refuse("invalid_path") }
+        steps = decoded
+    }
+    guard expect == "app.zen-browser.zen",
+          !steps.isEmpty, steps.count <= 512,
+          steps.allSatisfy({ $0.delayMs >= 0 }), steps.reduce(0, { $0 + $1.delayMs }) <= 5000
+    else { refuse("invalid_path") }
+    // The server plans in the destination screen's CSS space, including the start.
+    // Switching backing scale mid-flight would make the pointer jump between displays.
+    guard let end = steps.last, let (destination, scale) = cssToPoints(end.x, end.y, dpr)
+    else { refuse("point_offscreen") }
+    let displays = NSScreen.screens.map(displayBounds)
+    for step in steps {
+        let point = CGPoint(x: step.x * dpr / scale, y: step.y * dpr / scale)
+        guard displays.contains(where: { $0.contains(point) }) else { refuse("point_offscreen") }
+        path.append((point, useconds_t(step.delayMs * 1000)))
+    }
+    target = destination
+} else {
+    guard let x = Double(args["x"] ?? ""), let y = Double(args["y"] ?? "") else { exit(2) }
+    guard let (point, _) = cssToPoints(x, y, dpr) else { refuse("point_offscreen", ["x": x, "y": y]) }
+    target = point
 }
-guard let target = point else { refuse("point_offscreen", ["x": x, "y": y]) }
 
 guard let front = frontmost(), front.bundleIdentifier == expect else {
     refuse("wrong_frontmost_app", ["frontmost": frontmost()?.bundleIdentifier ?? ""])
@@ -293,19 +403,106 @@ guard let o = owner, o.pid == Int(front.processIdentifier) else {
     refuse("point_covered", ["coveredBy": owner.map { "\($0.name) (\($0.detail))" } ?? "nothing"])
 }
 _ = o
-let restore = CGEvent(source: nil)?.location
+let restore = args["keep-cursor"] == nil ? CGEvent(source: nil)?.location : nil
+let finalPt = restore ?? target
+let finalCursor = ["x": finalPt.x, "y": finalPt.y]
 let src = CGEventSource(stateID: .hidSystemState)
+if !path.isEmpty {
+    for (index, waypoint) in path.enumerated() {
+        var remaining = waypoint.1
+        while remaining > 0 {
+            let chunk = min(remaining, 500_000)
+            usleep(chunk)
+            remaining -= chunk
+        }
+        guard !screenLocked(), frontmost()?.processIdentifier == front.processIdentifier,
+              index != path.count - 1 || ownerAtPoint()?.pid == Int(front.processIdentifier),
+              let event = CGEvent(mouseEventSource: src, mouseType: .mouseMoved,
+                                  mouseCursorPosition: waypoint.0, mouseButton: .left) else {
+            if let r = restore { CGWarpMouseCursorPosition(r) }
+            refuse("move_interrupted")
+        }
+        event.post(tap: .cghidEventTap)
+    }
+}
+if command == "move" {
+    if let r = restore {
+        usleep(20_000)
+        CGWarpMouseCursorPosition(r)
+    }
+    emit(["ok": true, "cursor": finalCursor, "restoredFocus": handBackFocus(from: front)])
+    exit(0)
+}
+
 func post(_ type: CGEventType) {
     let e = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: target, mouseButton: .left)!
     if type != .mouseMoved { e.setIntegerValueField(.mouseEventClickState, value: 1) }
     e.post(tap: .cghidEventTap)
 }
-post(.mouseMoved)
-usleep(40_000)
+if command == "scroll" {
+    struct ScrollTick: Decodable {
+        let dx, dy, delayMs: Double
+    }
+    guard expect == "app.zen-browser.zen",
+          let data = args["ticks-json"]?.data(using: .utf8),
+          let ticks = try? JSONDecoder().decode([ScrollTick].self, from: data),
+          (1...200).contains(ticks.count),
+          ticks.allSatisfy({ (0...2000).contains($0.delayMs) &&
+              abs($0.dx) <= Double(Int32.max) && abs($0.dy) <= Double(Int32.max) })
+    else { refuse("invalid_ticks") }
+
+    func restoreCursor() {
+        if let r = restore { CGWarpMouseCursorPosition(r) }
+    }
+    func stopScroll(_ reason: String) -> Never {
+        restoreCursor()
+        refuse(reason)
+    }
+    func checkScrollTarget() {
+        if screenLocked() { stopScroll("screen_locked") }
+        guard let current = frontmost(), current.bundleIdentifier == expect,
+              current.processIdentifier == front.processIdentifier else { stopScroll("wrong_frontmost_app") }
+        if ownerAtPoint()?.pid != Int(front.processIdentifier) { stopScroll("point_covered") }
+    }
+    checkScrollTarget()
+    post(.mouseMoved)
+    for tick in ticks {
+        if tick.delayMs > 0 { Thread.sleep(forTimeInterval: tick.delayMs / 1000) }
+        checkScrollTarget()
+        // Positive Quartz wheel1 moves the viewport up (decreases scrollY).
+        // Firefox negates both AppKit axes, so invert scrollBy(dx, dy) here.
+        guard let event = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2,
+            wheel1: Int32((-tick.dy).rounded()), wheel2: Int32((-tick.dx).rounded()), wheel3: 0)
+        else { stopScroll("event_creation_failed") }
+        event.location = target
+        event.post(tap: .cghidEventTap)
+    }
+    usleep(60_000)
+    restoreCursor()
+    emit(["ok": true, "ticks": ticks.count, "cursor": finalCursor, "points": ["x": target.x, "y": target.y],
+          "restoredFocus": handBackFocus(from: front)])
+    exit(0)
+}
+
+if path.isEmpty { post(.mouseMoved) }
+Thread.sleep(forTimeInterval: Double(dwell) / 1000)
+func abortClick(_ reason: String) -> Never {
+    if let r = restore { CGWarpMouseCursorPosition(r) }
+    refuse(reason)
+}
+// Hover can open an overlay. Ask the extension to hit-test again before pressing.
+if args["verify"] == "1" {
+    FileHandle.standardError.write(Data("verify\n".utf8))
+    var input = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+    guard poll(&input, 1, 2000) > 0, readLine() == "ok" else { abortClick("verification_failed") }
+}
+if screenLocked() { abortClick("screen_locked") }
+if frontmost()?.processIdentifier != front.processIdentifier { abortClick("wrong_frontmost_app") }
+if ownerAtPoint()?.pid != Int(front.processIdentifier) { abortClick("point_covered") }
 post(.leftMouseDown)
-usleep(60_000)
+Thread.sleep(forTimeInterval: Double(hold) / 1000)
 post(.leftMouseUp)
 usleep(60_000)
 if let r = restore { CGWarpMouseCursorPosition(r) }
 
-emit(["ok": true, "points": ["x": target.x, "y": target.y], "restoredFocus": handBackFocus(from: front)])
+emit(["ok": true, "cursor": finalCursor, "points": ["x": target.x, "y": target.y], "restoredFocus": handBackFocus(from: front)])

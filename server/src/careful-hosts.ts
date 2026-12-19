@@ -23,10 +23,14 @@ export const DEFAULT_CAREFUL_DOMAINS = [
   "threads.com",
   "tiktok.com",
   "reddit.com",
+  "bsky.app",
+  "pinterest.com",
+  "snapchat.com",
+  "tumblr.com",
 ] as const;
 
 /** Tools that load a page or more content, i.e. the volume a platform's bot detection counts. */
-const LOADS = new Set(["open_url", "navigate_page", "navigate_history", "new_page", "new_page_in_container"]);
+const LOADS = new Set(["open_link_in_tab", "revisit_page", "open_url", "navigate_page", "navigate_history", "new_page", "new_page_in_container"]);
 const SCROLLS = new Set(["scroll"]);
 
 /** Past this many loads + scrolls on one site in a session, the reminder tells the agent to wrap up. */
@@ -100,7 +104,9 @@ function fullNotice(domain: string, source: string): string {
   return [
     `[careful-site] ${domain}: this browser is signed in to the user's real account here, and the site's terms ban automated access. The risk to that account comes from how it is used:`,
     "• Read only. Never like, follow, reply, post, repost, DM, vote or change a setting.",
+    "• Preserve the user's tabs. For visible text on non-sensitive pages use screenshot_page with ocr=true. Avoid incidental clicks, selection and clipboard changes.",
     "• A person's pace and volume: a few searches or pages, no scroll loops to load more, no repeated or scheduled runs.",
+    "• Human-like interaction (curved mouse movement, varied clicks, hover dwell, typo-corrected typing, variable scrolling with backtrack, paced navigation) is ON by default here (pass human=false to override). Use reading_pause on loaded content before proceeding.",
     "• If the site shows a rate limit, a captcha, \"this request looks like it might be automated\" or a locked-account page, stop and tell the user. Do not retry or work around it.",
     `(Careful-site list: ${source}.)`,
   ].join("\n");

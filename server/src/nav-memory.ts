@@ -41,6 +41,7 @@ type ToolHandler = (args: Record<string, unknown>, extra?: unknown) => Promise<T
 const NO_LOCATION_TOOLS = new Set([
   "list_containers",
   "set_default_container",
+  "set_agent_mode",
   // container_routes takes a url only to explain how it would resolve; nothing is visited,
   // so capturing it would attribute navigation memory to a page that was never opened.
   "container_routes",
@@ -69,6 +70,15 @@ export class NavContext {
     private readonly identityKey: string = randomBytes(32).toString("hex"),
     private readonly careful: CarefulHosts | null = null,
   ) {}
+
+  defaultTabReuse(host: string): "never" | "host" {
+    return this.careful?.match(host) ? "never" : "host";
+  }
+
+  defaultHuman(hostOrUrl: string): boolean {
+    const normalized = normalizeUrl(hostOrUrl)?.host ?? normalizeHost(hostOrUrl);
+    return Boolean(normalized && this.careful?.match(normalized));
+  }
 
   pageKey(url: string): string | null { return pageFingerprint(url, this.identityKey); }
 

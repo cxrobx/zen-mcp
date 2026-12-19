@@ -1,3 +1,4 @@
+import type { ScrollTick, HumanTypeOptions, TypingAction, HumanClickOptions, HumanHoverOptions, MousePathOptions, Point, Rect } from "./human.js";
 import type { ActionNetwork } from "./network.js";
 
 export const Methods = {
@@ -13,7 +14,9 @@ export const Methods = {
   DomTakeSnapshot: "dom.takeSnapshot",
   DomClearSnapshot: "dom.clearSnapshot",
   DomClick: "dom.click",
+  DomMoveMouse: "dom.moveMouse",
   DomHover: "dom.hover",
+  DomResolveLink: "dom.resolveLink",
   DomFill: "dom.fill",
   DomFillForm: "dom.fillForm",
   DomDrag: "dom.drag",
@@ -28,6 +31,7 @@ export const Methods = {
   DomDragByLocator: "dom.dragByLocator",
   DomSelectOptionByLocator: "dom.selectOptionByLocator",
   DomPressKey: "dom.pressKey",
+  DomViewportReadingStats: "dom.viewportReadingStats",
   DomScroll: "dom.scroll",
   DomTrustedPoint: "dom.trustedPoint",
   NetworkList: "network.list",
@@ -190,6 +194,7 @@ export interface ClearSnapshotParams {
 }
 
 export interface UidActionParams {
+  human?: boolean | HumanClickOptions | HumanHoverOptions;
   tabId: number;
   uid: string;
   /** dom.click only: report the requests the click set off (default true). */
@@ -274,6 +279,7 @@ export type LocatorSpec =
   | { kind: "xpath"; expression: string };
 
 export interface LocatorParams {
+  human?: boolean | HumanClickOptions | HumanHoverOptions;
   tabId: number;
   locator: LocatorSpec;
   timeoutMs?: number;
@@ -297,6 +303,11 @@ export interface ActionFeedback {
 }
 
 export interface InteractionResult extends TabIdResult {
+  typing?: { chars: number; keystrokes: number; typos: number; durationMs: number };
+  hoverPoint?: Point & { relX: number; relY: number };
+  dwellMs?: number;
+  selected?: boolean;
+  clickPoint?: Point & { relX: number; relY: number };
   matchedTag?: string;
   /**
    * Set when something else was painted over the click point: a short description of it.
@@ -316,6 +327,25 @@ export interface InteractionResult extends TabIdResult {
   network?: ActionNetwork;
 }
 
+export interface MoveMouseParams extends MousePathOptions {
+  tabId: number;
+  uid?: string;
+  locator?: LocatorSpec;
+  x?: number;
+  y?: number;
+  timeoutMs?: number;
+}
+
+export interface MoveMouseResult {
+  tabId: number;
+  from: Point;
+  to: Point;
+  steps: number;
+  durationMs: number;
+  matchedTag?: string;
+  feedback?: ActionFeedback;
+}
+
 /**
  * Opt-in trusted input: where on screen to post a real OS click for one element. The
  * extension brings the tab's window to the front (activate=true), scrolls the element into
@@ -323,6 +353,10 @@ export interface InteractionResult extends TabIdResult {
  * once to prepare, once (activate=false, scroll=false) as the last check before firing.
  */
 export interface TrustedPointParams {
+  requireEditableFocus?: boolean;
+  screenPoint?: Point;
+  x?: number;
+  y?: number;
   tabId: number;
   uid?: string;
   locator?: LocatorSpec;
@@ -332,12 +366,15 @@ export interface TrustedPointParams {
 }
 
 export interface TrustedPointResult {
+  rect?: Rect;
   ok: boolean;
   /** not_found | not_visible | covered | ambiguous | tab_not_active | window_not_focused */
   reason?: string;
   coveredBy?: string;
   /** With reason "ambiguous": how many elements a uid's snapshot selector matched. */
   matches?: number;
+  clientX?: number;
+  clientY?: number;
   screenX?: number;
   screenY?: number;
   devicePixelRatio?: number;
@@ -353,7 +390,12 @@ export interface FillByLocatorParams extends LocatorParams {
   value: string;
 }
 
-export interface TypeByLocatorParams extends LocatorParams {
+export interface TypeByLocatorParams extends Omit<LocatorParams, "human"> {
+  human?: boolean | HumanTypeOptions;
+  actions?: TypingAction[];
+  finalize?: boolean;
+  clickFirst?: boolean;
+  continuation?: boolean;
   text: string;
   delayMs?: number;
   clearFirst?: boolean;
@@ -393,7 +435,23 @@ export interface PressKeyParams {
   timeoutMs?: number;
 }
 
+export interface ViewportReadingStatsParams {
+  tabId: number;
+  uid?: string;
+  locator?: LocatorSpec;
+  timeoutMs?: number;
+}
+export interface ViewportReadingStatsResult {
+  tabId: number;
+  words: number;
+  chars: number;
+  viewport: { width: number; height: number };
+  focusRect?: Rect;
+}
+
 export interface ScrollParams {
+  measureOnly?: boolean;
+  ticks?: ScrollTick[];
   tabId: number;
   x?: number;
   y?: number;
@@ -404,6 +462,9 @@ export interface ScrollParams {
 }
 
 export interface ScrollResult {
+  viewportWidth?: number;
+  viewportHeight?: number;
+  targetDelta?: { dx: number; dy: number };
   tabId: number;
   x: number;
   y: number;
@@ -503,4 +564,21 @@ export interface InfoGetResult {
   tabCount: number;
   containerCount: number;
   protocolVersion: number;
+}
+
+export interface ResolveLinkParams {
+  tabId: number;
+  uid?: string;
+  locator?: LocatorSpec;
+  timeoutMs?: number;
+  human?: boolean | HumanHoverOptions;
+}
+
+export interface ResolveLinkResult {
+  tabId: number;
+  href: string;
+  text?: string;
+  matchedTag?: string;
+  hoverPoint?: Point & { relX: number; relY: number };
+  dwellMs?: number;
 }

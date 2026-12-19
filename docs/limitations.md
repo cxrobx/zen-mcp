@@ -6,7 +6,7 @@ Moved from the README. The design premise and the short version are in the [READ
 
 Use it when the automation has to happen **in your real browser** — authenticated dashboards, admin consoles, anything behind a login — or when you want several container-scoped MCP entries (`zen-cxv`, `zen-personal`, …) sharing one running browser that never gets interrupted.
 
-The current surface is **41 tools** (38 browser tools plus 3 local navigation-memory tools).
+The current surface is **53 tools** (49 browser tools plus 4 local navigation-memory tools).
 
 What the MV3 sandbox puts out of reach, and what to use instead:
 
@@ -27,7 +27,7 @@ Every click, hover and key press is built in JavaScript and fired with `dispatch
 |---|---|
 | A click that opens a new tab or window (`target="_blank"`, `window.open`) — the popup blocker stops it, and Firefox's "prevented a pop-up" bar is outside what `screenshot_page` captures | For a `_blank` link, `click` names the URL in its result (`opens in a new tab: <url>`); `open_url` it. A button that builds its URL in script: `click` with `trusted: true` |
 | Clipboard writes, fullscreen, file pickers, audible autoplay | Not reachable. File uploads: Playwright, where the session isn't needed |
-| CSS `:hover` — `hover` fires mouse events but never puts the element in the hover state | Works only on menus that open from JavaScript listeners |
+| CSS `:hover` — synthetic `hover` fires mouse events but never puts the element in the hover state | Works on menus opened by JS listeners, or pass `trusted: true` to `hover` / `hover_by_uid` to move the real cursor |
 | The browser's own handling of a key: `press_key` doesn't type text, move focus on `Tab`, submit a form on `Enter`, or reach browser shortcuts like `Cmd+L` | `fill`/`type` for text, `click` the submit button, `open_url`/`navigate_page` for navigation, or `press_key` with `trusted: true` |
 | Sites that check `isTrusted` and ignore synthetic events (Google's Material dropdowns, some option menus, some anti-bot checks) | `click` / `click_by_uid` with `trusted: true`; `select_option` with `trusted: true` for a custom listbox |
 
@@ -35,7 +35,7 @@ Where the page cancels part of a click, `click` behaves as a browser does (since
 
 ### Trusted input (opt-in)
 
-`click`, `click_by_uid`, `select_option` and `press_key` take `trusted: true`. Instead of dispatching events, zen-mcp posts **one real macOS mouse click** at the element's position on screen, through a small native helper (`native/zen-mcp-input`, `CGEventPost`). The page sees `isTrusted: true` and the browser counts it as a user action, so Material dropdowns open and `window.open` popups are allowed. It is not a browser remote-control channel: nothing new listens on a port, and the helper does exactly two things, a left click and one key press (or combo).
+`click`, `click_by_uid`, `hover`, `hover_by_uid`, `move_mouse`, `type`, `scroll`, `select_option` and `press_key` take `trusted: true`. Instead of dispatching JS events, zen-mcp posts real macOS pointer, pixel scroll wheel, or keyboard events at the element's position on screen, through a small native helper (`native/zen-mcp-input`, `CGEventPost`). The page sees `isTrusted: true` and the browser counts it as a user action, so Material dropdowns open, CSS `:hover` menus respond, and `window.open` popups are allowed. When combined with `human: true`, the helper glides along curved waypoints, lands at a varied point inside the element, types keystrokes with realistic cadence and typo corrections, and replays variable-speed pixel wheel bursts with upward backtracks. For unattended machines, `set_agent_mode` (or `ZEN_MCP_AGENT_MODE` / `~/.config/zen-mcp/agent-mode.json`) can enable `auto_idle` or `foreground_trusted` mode with sticky cursor/focus continuity and foreground tab activation. It is not a browser remote-control channel: nothing new listens on a port.
 
 A trusted click names any tab or popup window it opened (`opened: tabId=…`), so a popup can be read or closed by id. A trusted `press_key` with a `selector` clicks that element first, the way a person focuses it; without one the key goes to whatever has focus in the tab. Because the key is real, the browser's own handling runs too: `Tab` moves focus, `Enter` submits. `Cmd+Q` and `Cmd+Opt+Esc` are refused.
 

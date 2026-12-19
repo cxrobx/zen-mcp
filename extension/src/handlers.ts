@@ -1,4 +1,5 @@
 import {
+  type ResolveLinkParams, type ResolveLinkResult,
   type ClearCookiesParams,
   type ClearCookiesResult,
   type ClearSnapshotParams,
@@ -23,6 +24,8 @@ import {
   type InteractionResult,
   type LocatorParams,
   type LocatorSpec,
+  type MoveMouseParams,
+  type MoveMouseResult,
   type NetworkListParams,
   type NetworkListResult,
   Methods,
@@ -44,6 +47,8 @@ import {
   type SetCookiesParams,
   type SetCookiesResult,
   type ScrollParams,
+  type ViewportReadingStatsParams,
+  type ViewportReadingStatsResult,
   type ScrollResult,
   type SnapshotUidEntry,
   type StorageClearParams,
@@ -400,6 +405,41 @@ async function restoreCredentialsInTab(tabId: number): Promise<void> {
   );
 }
 
+async function ensureHumanInjected(tabId: number, frameId?: number): Promise<void> {
+  if (await executeInMain(tabId, () => window.__zenExtMcpHuman?.version === 2, [], { frameId })) return;
+  try {
+    await withTimeout(
+      browser.scripting.executeScript({
+        target: frameId === undefined ? { tabId } : { tabId, frameIds: [frameId] },
+        files: ["human/inject.js"],
+        world: "MAIN" as browser.scripting.ExecutionWorld,
+      }),
+      EXECUTE_SCRIPT_TIMEOUT_MS,
+      "mouse helper injection timed out",
+    );
+  } catch (err) {
+    throw await scriptError(tabId, err);
+  }
+}
+
+async function runHumanAction(
+  action: "click" | "hover",
+  tabId: number, params: LocatorParams | UidActionParams,
+  target: { selector?: string; locator?: LocatorSpec; timeoutMs?: number }, frameId?: number,
+): Promise<InteractionResult> {
+  await ensureHumanInjected(tabId, frameId);
+  const opts = typeof params.human === "object" ? params.human : {};
+  return withFeedback(tabId, async () => {
+    // A page-world object may fail structured cloning after the click has fired.
+    const json = await executeInMain<string>(tabId, async (arg, kind) => {
+      const api = window.__zenExtMcpHuman!;
+      if (kind === "hover") return JSON.stringify(await api.humanHover(arg as Parameters<typeof api.humanHover>[0]));
+      return JSON.stringify(await api.humanClick(arg as Parameters<typeof api.humanClick>[0]));
+    }, [{ ...opts, ...target }, action], { frameId });
+    return JSON.parse(json) as Omit<InteractionResult, "tabId" | "feedback">;
+  }, { watchNetwork: params.watchNetwork !== false && (action === "click" || ("select" in opts && opts.select === true)) });
+}
+
 async function ensureEvaluatorInjected(tabId: number): Promise<void> {
   try {
     const alreadyPresent = await executeInMain<boolean>(
@@ -602,7 +642,7 @@ async function runFillLike(
     [command],
     { frameId },
   );
-  if (first?.filledStuck !== false) return first;
+  if (first?.filledStuck !== false || command.continuation || command.finalize === false) return first;
   try {
     const tab = await browser.tabs.get(tabId);
     if (tab.windowId !== undefined) {
@@ -1147,6 +1187,10 @@ async function runInteractionCommand(raw: unknown): Promise<Record<string, unkno
     }
     return { filledStuck: stuck };
   }
+  if (command.kind === "humanType") {
+    const api = window.__zenExtMcpHuman!;
+    return api.humanType(command as Parameters<typeof api.humanType>[0]);
+  }
   if (command.kind === "type") {
     const el = await findTarget();
     const stuck = await typeElement(
@@ -1206,11 +1250,22 @@ async function runInteractionCommand(raw: unknown): Promise<Record<string, unkno
 // something else. Self-contained: serialized into the page.
 async function locateForTrustedInput(raw: unknown): Promise<TrustedPointResult> {
   const p = raw as {
+    requireEditableFocus?: boolean;
+    screenPoint?: { x: number; y: number };
+    x?: number;
+    y?: number;
     selector: string | null;
     locator: LocatorSpec | null;
     scroll: boolean;
     timeoutMs: number;
   };
+  if (p.x !== undefined && p.y !== undefined) {
+    const { x, y } = p;
+    if (!(x >= 0 && x < innerWidth && y >= 0 && y < innerHeight)) return { ok: false, reason: "not_visible" };
+    const w = window as unknown as { mozInnerScreenX: number; mozInnerScreenY: number };
+    return { ok: true, clientX: x, clientY: y, screenX: w.mozInnerScreenX + x,
+      screenY: w.mozInnerScreenY + y, devicePixelRatio: window.devicePixelRatio };
+  }
   // Resolves a snapshot selector across open shadow roots: parts split on ' >>> ' (see
   // snapshot/selectorGenerator.ts) descend through each host's shadowRoot. A plain selector
   // that matches nothing in the document is also tried inside every open shadow root.
@@ -1278,11 +1333,21 @@ async function locateForTrustedInput(raw: unknown): Promise<TrustedPointResult> 
   const top = Math.max(r.top, 0);
   const bottom = Math.min(r.bottom, window.innerHeight);
   if (right - left < 1 || bottom - top < 1) return { ok: false, reason: "not_visible" };
-  const x = (left + right) / 2;
-  const y = (top + bottom) / 2;
+  const w = window as unknown as { mozInnerScreenX: number; mozInnerScreenY: number };
+  const x = p.screenPoint ? p.screenPoint.x - w.mozInnerScreenX : (left + right) / 2;
+  const y = p.screenPoint ? p.screenPoint.y - w.mozInnerScreenY : (top + bottom) / 2;
+  if (!(x > left && x < right && y > top && y < bottom)) return { ok: false, reason: "not_visible" };
   // What is painted at the point, through open shadow roots, and whether it is el (or inside
   // el, or el's shadow host chain).
   const root = el.getRootNode() as Document | ShadowRoot;
+  if (p.requireEditableFocus) {
+    const editable = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+      ? !el.disabled && !el.readOnly && (el instanceof HTMLTextAreaElement ||
+        ["text", "search", "email", "tel", "url", "password", "number"].includes(el.type))
+      : el instanceof HTMLElement && el.isContentEditable;
+    if (!editable || !document.hasFocus() || root.activeElement !== el)
+      return { ok: false, reason: "field_not_focused" };
+  }
   let hit: Element | null = document.elementFromPoint(x, y);
   while (hit && hit.shadowRoot) {
     const inner = hit.shadowRoot.elementFromPoint(x, y);
@@ -1304,9 +1369,10 @@ async function locateForTrustedInput(raw: unknown): Promise<TrustedPointResult> 
       : "nothing";
     return { ok: false, reason: "covered", coveredBy: name };
   }
-  const w = window as unknown as { mozInnerScreenX: number; mozInnerScreenY: number };
   return {
     ok: true,
+    rect: { x: w.mozInnerScreenX + left, y: w.mozInnerScreenY + top, width: right - left, height: bottom - top },
+    clientX: x, clientY: y,
     screenX: w.mozInnerScreenX + x,
     screenY: w.mozInnerScreenY + y,
     devicePixelRatio: window.devicePixelRatio,
@@ -1370,6 +1436,15 @@ async function runScrollCommand(raw: unknown): Promise<Omit<ScrollResult, "tabId
     throw new Error(`element not found: ${label} after ${Date.now() - start}ms`);
   };
 
+  let targetDelta: ScrollResult["targetDelta"];
+  const center = (el: Element) => {
+    if (!params.measureOnly) return el.scrollIntoView({ block: "center", inline: "center" });
+    const rect = el.getBoundingClientRect();
+    targetDelta = {
+      dx: rect.left + (rect.width - window.innerWidth) / 2,
+      dy: rect.top + (rect.height - window.innerHeight) / 2,
+    };
+  };
   if (typeof params.selector === "string") {
     // A uid's snapshot selector: several matches would scroll to a guess (T315).
     const matches = deepQueryAll(params.selector);
@@ -1380,15 +1455,16 @@ async function runScrollCommand(raw: unknown): Promise<Omit<ScrollResult, "tabId
     }
     const el = matches[0];
     if (!el) throw new Error(`element not found: ${params.selector}`);
-    el.scrollIntoView({ block: "center", inline: "center" });
+    center(el);
   } else if (params.locator) {
     const el = await waitForLocator(params.locator as LocatorSpec);
-    el.scrollIntoView({ block: "center", inline: "center" });
+    center(el);
   } else {
     const dx = typeof params.x === "number" ? params.x : 0;
     let dy = typeof params.y === "number" ? params.y : 0;
     if (typeof params.pages === "number") dy += params.pages * window.innerHeight;
-    window.scrollBy(dx, dy);
+    if (params.measureOnly) targetDelta = { dx, dy };
+    else window.scrollBy(dx, dy);
   }
 
   const doc = document.documentElement;
@@ -1399,6 +1475,7 @@ async function runScrollCommand(raw: unknown): Promise<Omit<ScrollResult, "tabId
   return {
     x,
     y,
+    ...(targetDelta && { targetDelta, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight }),
     atTop: y <= 0,
     atBottom: y >= maxY - 1,
     atLeft: x <= 0,
@@ -1681,6 +1758,7 @@ export const handlers: Record<string, Handler> = {
     const tabId = requireNumber(params?.tabId, "tabId");
     const uid = requireString(params?.uid, "uid");
     const entry = await lookupUidEntry(tabId, uid);
+    if (params.human) return runHumanAction("click", tabId, params, { selector: entry.css }, entry.frameId);
     return withFeedback(tabId, async () =>
       executeInMain(
         tabId,
@@ -1692,11 +1770,67 @@ export const handlers: Record<string, Handler> = {
     );
   },
 
+  [Methods.DomViewportReadingStats]: async (raw): Promise<ViewportReadingStatsResult> => {
+    const { tabId, uid, locator, timeoutMs } = raw as ViewportReadingStatsParams;
+    requireNumber(tabId, "tabId");
+    if (uid !== undefined && locator) throw new Error("Provide either uid or locator");
+    const entry = uid === undefined ? undefined : await lookupUidEntry(tabId, uid);
+    const frameId = entry?.frameId;
+    await ensureHumanInjected(tabId, frameId);
+    const stats = await executeInMain<Omit<ViewportReadingStatsResult, "tabId">>(
+      tabId,
+      options => window.__zenExtMcpHuman!.viewportReadingStats(options as MoveMouseParams),
+      [{ selector: entry?.css, locator, timeoutMs }],
+      { frameId },
+    );
+    // MAIN is page-controlled. Only forward the numeric fields we expect.
+    const { words, chars, viewport, focusRect } = stats;
+    const { width, height } = viewport;
+    const rect = focusRect && { x: focusRect.x, y: focusRect.y, width: focusRect.width, height: focusRect.height };
+    if (![words, chars, width, height, ...Object.values(rect ?? {})].every(Number.isFinite))
+      throw new Error("Invalid reading statistics");
+    return { tabId, words, chars, viewport: { width, height }, focusRect: rect };
+  },
+
+  [Methods.DomMoveMouse]: async (raw): Promise<MoveMouseResult> => {
+    const { tabId, uid, ...opts } = raw as MoveMouseParams;
+    requireNumber(tabId, "tabId");
+    const entry = uid === undefined ? undefined : await lookupUidEntry(tabId, uid);
+    const frameId = entry?.frameId;
+    await ensureHumanInjected(tabId, frameId);
+    const before = await browser.tabs.get(tabId);
+    const result = await executeInMain<Omit<MoveMouseResult, "tabId">>(
+      tabId,
+      (options) => window.__zenExtMcpHuman!.moveMouse(options as MoveMouseParams),
+      [{ ...opts, selector: entry?.css }],
+      { frameId },
+    );
+    return { ...result, tabId, feedback: await collectFeedback(tabId, {
+      url: before.url ?? "", title: before.title ?? "",
+    }) };
+  },
+
+  [Methods.DomResolveLink]: async (raw): Promise<ResolveLinkResult> => {
+    const params = raw as ResolveLinkParams;
+    const tabId = requireNumber(params?.tabId, "tabId");
+    if ((params.uid !== undefined) === (params.locator !== undefined))
+      throw new Error("provide exactly one of uid or locator");
+    const entry = params.uid === undefined ? undefined : await lookupUidEntry(tabId, requireString(params.uid, "uid"));
+    const target = entry ? { selector: entry.css } : { locator: requireLocatorParams(raw).locator };
+    await ensureHumanInjected(tabId, entry?.frameId);
+    const json = await executeInMain<string>(tabId, async arg => {
+      const api = window.__zenExtMcpHuman!;
+      return JSON.stringify(await api.resolveLink(arg as Parameters<typeof api.resolveLink>[0]));
+    }, [{ ...target, timeoutMs: params.timeoutMs, human: params.human }], { frameId: entry?.frameId });
+    return { ...JSON.parse(json), tabId };
+  },
+
   [Methods.DomHover]: async (raw): Promise<InteractionResult> => {
     const params = raw as UidActionParams;
     const tabId = requireNumber(params?.tabId, "tabId");
     const uid = requireString(params?.uid, "uid");
     const entry = await lookupUidEntry(tabId, uid);
+    if (params.human) return runHumanAction("hover", tabId, params, { selector: entry.css }, entry.frameId);
     return withFeedback(tabId, async () =>
       executeInMain(
         tabId,
@@ -1814,6 +1948,8 @@ export const handlers: Record<string, Handler> = {
 
   [Methods.DomClickByLocator]: async (raw): Promise<InteractionResult> => {
     const { tabId, locator, timeoutMs } = requireLocatorParams(raw);
+    const params = raw as LocatorParams;
+    if (params.human) return runHumanAction("click", tabId, params, { locator, timeoutMs });
     return withFeedback(
       tabId,
       async () =>
@@ -1864,12 +2000,12 @@ export const handlers: Record<string, Handler> = {
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
     const page: TrustedPointResult =
-      selector === null && !p.locator
+      selector === null && !p.locator && p.x === undefined
         ? { ok: true }
         : await executeInMain<TrustedPointResult>(
       tabId,
       locateForTrustedInput,
-      [{ selector, locator: p.locator ?? null, scroll: p.scroll, timeoutMs: p.timeoutMs ?? 5_000 }],
+      [{ selector, requireEditableFocus: p.requireEditableFocus, screenPoint: p.screenPoint, x: p.x, y: p.y, locator: p.locator ?? null, scroll: p.scroll, timeoutMs: p.timeoutMs ?? 5_000 }],
       { frameId },
     );
     const now = await browser.tabs.get(tabId);
@@ -1888,6 +2024,8 @@ export const handlers: Record<string, Handler> = {
 
   [Methods.DomHoverByLocator]: async (raw): Promise<InteractionResult> => {
     const { tabId, locator, timeoutMs } = requireLocatorParams(raw);
+    const params = raw as LocatorParams;
+    if (params.human) return runHumanAction("hover", tabId, params, { locator, timeoutMs });
     return withFeedback(tabId, async () =>
       executeInMain(tabId, runInteractionCommand, [
         { kind: "hover", locator, timeoutMs },
@@ -1916,6 +2054,18 @@ export const handlers: Record<string, Handler> = {
     const { tabId, locator, timeoutMs } = requireLocatorParams(params);
     if (typeof params.text !== "string") throw new Error("text must be a string");
     return withFeedback(tabId, async () => {
+      if (params.human || params.actions) {
+        await ensureHumanInjected(tabId);
+        const result = await runFillLike(tabId, {
+          kind: "humanType", locator, timeoutMs, text: params.text, actions: params.actions,
+          humanOptions: typeof params.human === "object" ? params.human : undefined,
+          clearFirst: params.clearFirst, clickFirst: params.clickFirst, finalize: params.finalize,
+          continuation: params.continuation,
+        });
+        if (result.filledStuck === false) throw new Error("Editor did not retain the typed text");
+        delete result.filledStuck;
+        return result;
+      }
       const result = await runFillLike(tabId, {
         kind: "type",
         locator,
@@ -1999,6 +2149,17 @@ export const handlers: Record<string, Handler> = {
       if (typeof params.pages === "number") command.pages = params.pages;
     }
     if (typeof params.timeoutMs === "number") command.timeoutMs = params.timeoutMs;
+    if (params.ticks) {
+      await ensureHumanInjected(tabId, frameId);
+      const result = await executeInMain<Omit<ScrollResult, "tabId">>(
+        tabId,
+        (ticks) => window.__zenExtMcpHuman!.humanScrollBurst(ticks as NonNullable<ScrollParams["ticks"]>),
+        [params.ticks],
+        { frameId },
+      );
+      return { tabId, ...result };
+    }
+    if (params.measureOnly) command.measureOnly = true;
     const result = await executeInMain<Omit<ScrollResult, "tabId">>(
       tabId,
       runScrollCommand,

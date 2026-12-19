@@ -128,3 +128,117 @@ test("location-free tools and a wrapper with no careful list never add anything"
   const r = await plain.wrap("open_url", async () => text("ok"))({ url: "https://x.com/" });
   assert.equal(r.content[0].text, "ok");
 });
+
+test("default tab reuse preserves existing careful-site tabs", () => {
+  const nav = new NavContext({}, false, "test", new CarefulHosts(["social.example.com"]));
+  assert.equal(nav.defaultTabReuse("m.social.example.com"), "never");
+  assert.equal(nav.defaultTabReuse("example.com"), "host");
+  assert.equal(new NavContext({}, false).defaultTabReuse("social.example.com"), "host");
+});
+
+test("defaultHuman turns on human-like interaction automatically on social/careful sites only", () => {
+  const nav = new NavContext({}, false, "test", new CarefulHosts(DEFAULT_CAREFUL_DOMAINS));
+  for (const url of [
+    "https://x.com/home",
+    "https://mobile.twitter.com/explore",
+    "https://www.linkedin.com/feed/",
+    "https://www.instagram.com/",
+    "https://www.reddit.com/r/programming",
+    "https://bsky.app/profile/example.bsky.social",
+    "https://www.pinterest.com/ideas/",
+    "https://www.tumblr.com/dashboard",
+  ]) {
+    assert.equal(nav.defaultHuman(url), true, `expected defaultHuman=true for ${url}`);
+  }
+  assert.equal(nav.defaultHuman("https://example.com/"), false);
+  assert.equal(new NavContext({}, false).defaultHuman("https://x.com/home"), false);
+});
+
+test("MCP tools auto-enable human mode on social sites and honor explicit human=false", async () => {
+  const { registerTools } = await import("../server/dist/tools.js");
+  const { AgentModeController } = await import("../server/dist/agent-mode.js");
+  const { Methods } = await import("../shared/dist/index.js");
+  const registered = new Map();
+  const fakeMcp = {
+    registerTool(name, _config, handler) {
+      registered.set(name, handler);
+    },
+  };
+  const calls = [];
+  const pages = [
+    { tabId: 11, windowId: 1, index: 0, url: "https://x.com/home", title: "Home / X", active: true, cookieStoreId: "firefox-default", containerName: null },
+    { tabId: 12, windowId: 1, index: 1, url: "https://example.com/", title: "Example", active: false, cookieStoreId: "firefox-default", containerName: null },
+  ];
+  const fakeDaemon = {
+    async call(method, params) {
+      calls.push({ method, params });
+      if (method === Methods.PagesList) return { pages };
+      if (method === Methods.DomClickByLocator || method === Methods.DomHoverByLocator) {
+        return { tabId: params.tabId, matchedTag: "BUTTON", feedback: { url: pages.find(p => p.tabId === params.tabId).url, title: "T", navigated: false } };
+      }
+      if (method === Methods.DomTypeByLocator) {
+        return {
+          tabId: params.tabId, matchedTag: "INPUT",
+          typing: { chars: 2, keystrokes: (params.actions ?? []).length, typos: 0, durationMs: 5 },
+          feedback: { url: pages.find(p => p.tabId === params.tabId).url, title: "T", navigated: false },
+        };
+      }
+      if (method === Methods.DomFillByLocator) {
+        return { tabId: params.tabId, matchedTag: "INPUT", feedback: { url: pages.find(p => p.tabId === params.tabId).url, title: "T", navigated: false } };
+      }
+      if (method === Methods.DomScroll) {
+        if (params.measureOnly) {
+          return { tabId: params.tabId, x: 0, y: 0, atTop: true, atBottom: false, atLeft: true, atRight: true, targetDelta: { dx: 0, dy: 0 } };
+        }
+        return { tabId: params.tabId, x: 0, y: 100, atTop: false, atBottom: false, atLeft: true, atRight: true };
+      }
+      if (method === Methods.DomResolveLink) {
+        return { tabId: params.tabId, href: "https://x.com/post/1", matchedTag: "A" };
+      }
+      if (method === Methods.PagesNew) {
+        return { tabId: 13, windowId: 1, url: params.url, cookieStoreId: "firefox-default", containerName: null };
+      }
+      throw new Error(`unexpected rpc ${method}`);
+    },
+  };
+  const nav = new NavContext(fakeDaemon, false, "k".repeat(64), new CarefulHosts(["x.com"]));
+  const bgMode = new AgentModeController({ mode: "background", scope: "social", idleSeconds: 120, onLocked: "fallback", stickyCursor: true, stickyFocus: true, foregroundTabs: true, source: "test" });
+  registerTools(fakeMcp, fakeDaemon, { current: null }, { name: "test", version: "0.0.0", daemonUrl: "ws://127.0.0.1:0" }, nav, bgMode);
+
+  // On x.com: click, hover, type, fill, scroll, open_link_in_tab all default to human=true
+  await registered.get("click")({ tabId: 11, selector: "button" });
+  assert.equal(calls.at(-1).params.human, true, "click on x.com should auto-enable human");
+
+  await registered.get("hover")({ tabId: 11, selector: "a" });
+  assert.equal(calls.at(-1).params.human, true, "hover on x.com should auto-enable human");
+
+  await registered.get("type")({ tabId: 11, selector: "input", text: "hi" });
+  assert.equal(calls.at(-1).method, Methods.DomTypeByLocator);
+  assert.ok(Array.isArray(calls.at(-1).params.actions), "type on x.com should send human typing actions");
+
+  await registered.get("fill")({ tabId: 11, selector: "input", value: "hi" });
+  assert.equal(calls.at(-1).method, Methods.DomTypeByLocator, "fill on x.com should route through human typing");
+  assert.ok(Array.isArray(calls.at(-1).params.actions));
+
+  await registered.get("scroll")({ tabId: 11, y: 0 });
+  assert.equal(calls.at(-1).params.measureOnly, true, "scroll on x.com should run human measure+burst flow");
+
+  calls.length = 0;
+  await registered.get("open_link_in_tab")({ tabId: 11, selector: "a" });
+  const resolveCall = calls.find(c => c.method === Methods.DomResolveLink);
+  assert.equal(resolveCall.params.human, true, "open_link_in_tab on x.com should hover first by default");
+
+  // Explicit human=false overrides the social-site default
+  await registered.get("click")({ tabId: 11, selector: "button", human: false });
+  assert.equal(calls.at(-1).params.human, undefined, "explicit human=false must disable human mode on x.com");
+
+  await registered.get("fill")({ tabId: 11, selector: "input", value: "hi", human: false });
+  assert.equal(calls.at(-1).method, Methods.DomFillByLocator, "explicit human=false on fill must use instant fill");
+
+  // Non-social site (example.com) stays fast/non-human by default
+  await registered.get("click")({ tabId: 12, selector: "button" });
+  assert.equal(calls.at(-1).params.human, undefined, "click on example.com must stay non-human by default");
+
+  await registered.get("fill")({ tabId: 12, selector: "input", value: "hi" });
+  assert.equal(calls.at(-1).method, Methods.DomFillByLocator, "fill on example.com must stay instant by default");
+});

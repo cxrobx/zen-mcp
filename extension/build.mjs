@@ -18,6 +18,7 @@ await build({
     join(srcDir, "snapshot/inject.ts"),
     join(srcDir, "readability/inject.ts"),
     join(srcDir, "mask/inject.ts"),
+    join(srcDir, "human/inject.ts"),
   ],
   outdir: outDir,
   bundle: true,
