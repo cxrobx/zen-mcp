@@ -1,5 +1,19 @@
 # Changelog
 
+## Extension 0.0.31: human-mode code runs out of the page's reach (2026-12-18)
+
+- The human-mode helpers (typing, clicks, hover, mouse paths, scroll bursts, link and reading
+  reads) and the trusted-input point lookup run in the extension's isolated world instead of
+  the page's. A page can no longer define `window.__zenExtMcpHuman` and have the extension call
+  its functions, and typing uses the browser's own value setter, so a framework's instance
+  setter can't intercept it.
+- The trusted point lookup also returns the viewport size, which trusted scroll uses for its
+  geometry.
+- A human `fill` into a plain input now counts as stuck when the value changed at all, not only
+  when it equals the requested text exactly.
+- New live probe `scripts/probe-human-isolated.mjs` (a hostile page global, a React-style value
+  tracker, a rich editor, a nested scroller; `--trusted` adds one real click).
+
 ## Review follow-ups: routing, history, scroll and cursor fixes (2026-12-18, server only)
 
 - `open_link_in_tab` follows the host→container table: a routed host or a console claim

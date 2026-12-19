@@ -405,14 +405,16 @@ async function restoreCredentialsInTab(tabId: number): Promise<void> {
   );
 }
 
+// The human-input API lives in the ISOLATED world (since 0.0.31): a page can't pre-define
+// __zenExtMcpHuman to receive typed text or fake a success, can't patch the DOM methods it
+// calls (Xray wrappers reach the native ones), and doesn't see a global to fingerprint.
 async function ensureHumanInjected(tabId: number, frameId?: number): Promise<void> {
-  if (await executeInMain(tabId, () => window.__zenExtMcpHuman?.version === 2, [], { frameId })) return;
+  if (await executeInIsolated(tabId, () => window.__zenExtMcpHuman?.version === 2, [], { frameId })) return;
   try {
     await withTimeout(
       browser.scripting.executeScript({
         target: frameId === undefined ? { tabId } : { tabId, frameIds: [frameId] },
         files: ["human/inject.js"],
-        world: "MAIN" as browser.scripting.ExecutionWorld,
       }),
       EXECUTE_SCRIPT_TIMEOUT_MS,
       "mouse helper injection timed out",
@@ -431,7 +433,7 @@ async function runHumanAction(
   const opts = typeof params.human === "object" ? params.human : {};
   return withFeedback(tabId, async () => {
     // A page-world object may fail structured cloning after the click has fired.
-    const json = await executeInMain<string>(tabId, async (arg, kind) => {
+    const json = await executeInIsolated<string>(tabId, async (arg, kind) => {
       const api = window.__zenExtMcpHuman!;
       if (kind === "hover") return JSON.stringify(await api.humanHover(arg as Parameters<typeof api.humanHover>[0]));
       return JSON.stringify(await api.humanClick(arg as Parameters<typeof api.humanClick>[0]));
@@ -468,7 +470,7 @@ async function executeInMain<T>(
   tabId: number,
   func: (...args: unknown[]) => T | Promise<T>,
   args: unknown[],
-  opts: { frameId?: number } = {},
+  opts: { frameId?: number; isolated?: boolean } = {},
 ): Promise<T> {
   let results: browser.scripting.InjectionResult[];
   try {
@@ -482,7 +484,7 @@ async function executeInMain<T>(
         // (awaited, if a promise) back as InjectionResult.result, which is what we read below.
         func: func as (...args: unknown[]) => void,
         args,
-        world: "MAIN" as browser.scripting.ExecutionWorld,
+        world: (opts.isolated ? "ISOLATED" : "MAIN") as browser.scripting.ExecutionWorld,
       }),
       EXECUTE_SCRIPT_TIMEOUT_MS,
       `page script did not finish within ${EXECUTE_SCRIPT_TIMEOUT_MS}ms; the page may be blocked by a dialog or a long-running main thread`,
@@ -500,6 +502,16 @@ async function executeInMain<T>(
     return JSON.parse(first.result.slice(INTERACTION_JSON_PREFIX.length)) as T;
   }
   return first.result as T;
+}
+
+/** executeInMain in the extension's ISOLATED world: the page can't see or tamper with it. */
+function executeInIsolated<T>(
+  tabId: number,
+  func: (...args: unknown[]) => T | Promise<T>,
+  args: unknown[],
+  opts: { frameId?: number } = {},
+): Promise<T> {
+  return executeInMain(tabId, func, args, { ...opts, isolated: true });
 }
 
 const INTERACTION_JSON_PREFIX = "\u0000zen-json:";
@@ -636,12 +648,13 @@ async function runFillLike(
   command: Record<string, unknown>,
   frameId?: number,
 ): Promise<Record<string, unknown>> {
-  const first = await executeInMain<Record<string, unknown>>(
-    tabId,
-    runInteractionCommand,
-    [command],
-    { frameId },
-  );
+  const run = () => command.kind === "humanType"
+    ? executeInIsolated<Record<string, unknown>>(tabId, async cmd => {
+        const api = window.__zenExtMcpHuman!;
+        return JSON.parse(JSON.stringify(await api.humanType(cmd as Parameters<typeof api.humanType>[0]))) as Record<string, unknown>;
+      }, [command], { frameId })
+    : executeInMain<Record<string, unknown>>(tabId, runInteractionCommand, [command], { frameId });
+  const first = await run();
   if (first?.filledStuck !== false || command.continuation || command.finalize === false) return first;
   try {
     const tab = await browser.tabs.get(tabId);
@@ -653,9 +666,7 @@ async function runFillLike(
   } catch {
     return first; // could not focus; surface the first attempt's result
   }
-  return executeInMain<Record<string, unknown>>(tabId, runInteractionCommand, [command], {
-    frameId,
-  });
+  return run();
 }
 
 async function runInteractionCommand(raw: unknown): Promise<Record<string, unknown>> {
@@ -1187,10 +1198,6 @@ async function runInteractionCommand(raw: unknown): Promise<Record<string, unkno
     }
     return { filledStuck: stuck };
   }
-  if (command.kind === "humanType") {
-    const api = window.__zenExtMcpHuman!;
-    return api.humanType(command as Parameters<typeof api.humanType>[0]);
-  }
   if (command.kind === "type") {
     const el = await findTarget();
     const stuck = await typeElement(
@@ -1264,7 +1271,8 @@ async function locateForTrustedInput(raw: unknown): Promise<TrustedPointResult> 
     if (!(x >= 0 && x < innerWidth && y >= 0 && y < innerHeight)) return { ok: false, reason: "not_visible" };
     const w = window as unknown as { mozInnerScreenX: number; mozInnerScreenY: number };
     return { ok: true, clientX: x, clientY: y, screenX: w.mozInnerScreenX + x,
-      screenY: w.mozInnerScreenY + y, devicePixelRatio: window.devicePixelRatio };
+      screenY: w.mozInnerScreenY + y, devicePixelRatio: window.devicePixelRatio,
+      viewportWidth: innerWidth, viewportHeight: innerHeight };
   }
   // Resolves a snapshot selector across open shadow roots: parts split on ' >>> ' (see
   // snapshot/selectorGenerator.ts) descend through each host's shadowRoot. A plain selector
@@ -1777,13 +1785,13 @@ export const handlers: Record<string, Handler> = {
     const entry = uid === undefined ? undefined : await lookupUidEntry(tabId, uid);
     const frameId = entry?.frameId;
     await ensureHumanInjected(tabId, frameId);
-    const stats = await executeInMain<Omit<ViewportReadingStatsResult, "tabId">>(
+    const stats = await executeInIsolated<Omit<ViewportReadingStatsResult, "tabId">>(
       tabId,
       options => window.__zenExtMcpHuman!.viewportReadingStats(options as MoveMouseParams),
       [{ selector: entry?.css, locator, timeoutMs }],
       { frameId },
     );
-    // MAIN is page-controlled. Only forward the numeric fields we expect.
+    // Only forward the numeric fields we expect.
     const { words, chars, viewport, focusRect } = stats;
     const { width, height } = viewport;
     const rect = focusRect && { x: focusRect.x, y: focusRect.y, width: focusRect.width, height: focusRect.height };
@@ -1799,7 +1807,7 @@ export const handlers: Record<string, Handler> = {
     const frameId = entry?.frameId;
     await ensureHumanInjected(tabId, frameId);
     const before = await browser.tabs.get(tabId);
-    const result = await executeInMain<Omit<MoveMouseResult, "tabId">>(
+    const result = await executeInIsolated<Omit<MoveMouseResult, "tabId">>(
       tabId,
       (options) => window.__zenExtMcpHuman!.moveMouse(options as MoveMouseParams),
       [{ ...opts, selector: entry?.css }],
@@ -1818,7 +1826,7 @@ export const handlers: Record<string, Handler> = {
     const entry = params.uid === undefined ? undefined : await lookupUidEntry(tabId, requireString(params.uid, "uid"));
     const target = entry ? { selector: entry.css } : { locator: requireLocatorParams(raw).locator };
     await ensureHumanInjected(tabId, entry?.frameId);
-    const json = await executeInMain<string>(tabId, async arg => {
+    const json = await executeInIsolated<string>(tabId, async arg => {
       const api = window.__zenExtMcpHuman!;
       return JSON.stringify(await api.resolveLink(arg as Parameters<typeof api.resolveLink>[0]));
     }, [{ ...target, timeoutMs: params.timeoutMs, human: params.human }], { frameId: entry?.frameId });
@@ -2002,7 +2010,8 @@ export const handlers: Record<string, Handler> = {
     const page: TrustedPointResult =
       selector === null && !p.locator && p.x === undefined
         ? { ok: true }
-        : await executeInMain<TrustedPointResult>(
+        // Isolated world (0.0.31+): the page can't fake where the real click or wheel lands.
+        : await executeInIsolated<TrustedPointResult>(
       tabId,
       locateForTrustedInput,
       [{ selector, requireEditableFocus: p.requireEditableFocus, screenPoint: p.screenPoint, x: p.x, y: p.y, locator: p.locator ?? null, scroll: p.scroll, timeoutMs: p.timeoutMs ?? 5_000 }],
@@ -2151,7 +2160,7 @@ export const handlers: Record<string, Handler> = {
     if (typeof params.timeoutMs === "number") command.timeoutMs = params.timeoutMs;
     if (params.ticks) {
       await ensureHumanInjected(tabId, frameId);
-      const result = await executeInMain<Omit<ScrollResult, "tabId">>(
+      const result = await executeInIsolated<Omit<ScrollResult, "tabId">>(
         tabId,
         (ticks) => window.__zenExtMcpHuman!.humanScrollBurst(ticks as NonNullable<ScrollParams["ticks"]>),
         [params.ticks],

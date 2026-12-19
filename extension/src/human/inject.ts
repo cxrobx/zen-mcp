@@ -350,7 +350,10 @@ async function humanType(opts: TypeOptions) {
   }
   if (input && opts.finalize !== false) input.dispatchEvent(new Event("change", { bubbles: true }));
   if (!input) await sleep(60);
-  const filledStuck = !!input || el.textContent === expected;
+  // A plain field may be reformatted (phone masks), so any change counts; one left exactly as
+  // it started means a controlled input threw the text away. That is safe to retry.
+  const filledStuck = input ? input.value === expected || input.value !== initial || expected === initial
+    : el.textContent === expected;
   if (!filledStuck && !opts.clearFirst && el.textContent !== initial)
     throw new Error("Editor accepted only part of the text. Stopped to avoid duplicate typing.");
   return { matchedTag: el.tagName, filledStuck, typing: {
