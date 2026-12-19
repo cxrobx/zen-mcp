@@ -12,8 +12,31 @@ Per-tab tools take `tabId` (durable) or `pageIdx` (positional) — see [Addressi
 | **DOM actions** | `click_by_uid`, `hover_by_uid`, `fill_by_uid`, `fill_form_by_uid`, `drag_by_uid_to_uid`, `click`, `move_mouse`, `hover`, `fill`, `fill_secret`, `use_saved_login`, `type`, `drag`, `select_option`, `press_key`, `reading_pause`, `scroll` |
 | **Cookies/storage** | `get_cookies`, `set_cookies`, `clear_cookies`, `get_storage`, `set_storage`, `clear_storage` |
 | **Network** | `get_network_requests` (click results also list the requests a click sent) |
-| **Batch & diagnostics** | `batch`, `set_agent_mode`, `get_firefox_info` |
+| **Fewer calls** | `batch` (named steps; follows a tab it opens), `read_urls` (many pages, background tabs), `run_script` (loops over the tools) |
+| **Diagnostics** | `set_agent_mode`, `get_firefox_info` |
 | **Navigation memory** | `get_domain_playbook`, `nav_memory_feedback`, `nav_memory_stats`, `nav_memory_forget` |
+
+## Doing the most per call: `batch`, `read_urls`, `run_script`
+
+Each separate tool call is a full model turn, and those turns, not the browser, are what make agent browser work slow. Three tools fold many steps into one call. The MCP instructions every session sees point at them.
+
+| Tool | Use it when | Notes |
+|---|---|---|
+| `batch` | You can already name every step (open → wait_for → click → fill → get_page_text) | Up to 25 steps, stops at the first failure. A step that opens a **new** tab (`open_url`, `new_page`, `new_page_in_container`, `open_link_in_tab`) becomes the tab for later steps that name none, after waiting (up to 15 s) for it to load. A tab `open_url` reused is the user's and never becomes the default. |
+| `read_urls` | Several pages to read | Up to 20 URLs. Each opens in a **new** background tab in its routed container (or `container`), waits for load and settle, is read (`as: text` or `markdown`), and is closed in a `finally`. The user's tabs are never navigated. Results keep the input order; a failure is named per URL, and a call where every URL failed is still a result. Careful sites are refused per URL (read them with `open_url`). A tab that would not close is named. |
+| `run_script` | A loop, or a step that needs an earlier result | The code is the body of an async function, run in a worker thread inside a fresh `node:vm` context holding only `zen`, `console` and the built-ins (no `require`, `process`, `fetch` or `document`). Each `zen.*` call goes through the tool's registered handler (schema, routing, careful sites, agent mode, nav capture, redaction), and returned values are credential-masked like tool text. `zen.open` always opens a new background tab and waits for it to load. Every tab opened on the script's behalf, by any tool, is owned by the run (tracked in `openTab`) and closed when it ends unless `zen.keep(tab)`; an open still in flight closes itself when it lands. `zen.open` ignores every option but `container` and `keep`: always a new, unfocused tab. Limits: `timeoutMs` (default 120 s, max 300 s; `terminate()` stops even a busy loop), 200 calls, 60 tab opens, 4 calls at once, 2 scripts per session, 60 000 chars of output. **Not callable from a script:** `fill_secret`, `use_saved_login`, every cookie and storage tool, `set_default_container`, `set_agent_mode`, `nav_memory_forget`, `batch`, `run_script`, and any tool on a careful site. The vm context is isolation for clean failure, not a security sandbox: the code comes from the agent, which already holds every tool it could reach, and the block list is enforced on the main thread. |
+
+Script API (tab = a tabId or `{tabId}`): `zen.open(url, {container})`, `zen.text(tab, selector?)`, `zen.markdown(tab)`, `zen.read(urls, {as, selector})`, `zen.links(tab, contains?, selector?)`, `zen.eval(tab, es5Code)`, `zen.click`, `zen.fill`, `zen.select`, `zen.press`, `zen.wait(tab, {condition, …})`, `zen.snapshot`, `zen.close`, `zen.keep`, `zen.sleep(ms)`, and `zen.call(tool, args)` for anything else. A tool error rejects, so wrap a step in `try/catch` to keep going.
+
+```js
+const list = await zen.open("https://example.com/products");
+const rows = [];
+for (const url of (await zen.links(list, "/p/")).slice(0, 10)) {
+  const [page] = await zen.read([url], { selector: ".specs" });
+  rows.push({ url, specs: page.text, error: page.error });
+}
+return rows;
+```
 
 ## Addressing tabs: `tabId` vs `pageIdx`
 

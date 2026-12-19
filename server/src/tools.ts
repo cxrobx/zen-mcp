@@ -94,6 +94,11 @@ import {
   routeSummaryLine,
 } from "./routes.js";
 import { isSpaceMarkerUrl, spaceMarkerUrl } from "./space-marker.js";
+import {
+  OPENS_TAB, SCRIPT_BLOCKED, SCRIPT_DEFAULT_TIMEOUT_MS, SCRIPT_DRAIN_MS, SCRIPT_MAX_CALLS, SCRIPT_MAX_CONCURRENT_RUNS,
+  SCRIPT_MAX_OUTPUT, SCRIPT_MAX_TAB_OPENS, SCRIPT_MAX_TIMEOUT_MS, type ScriptRunContext,
+  maskValue, runScriptInWorker, scriptRun, toolValue, withValue,
+} from "./scripting.js";
 import { type DiffCapture, decodePng, diffReport } from "./png-diff.js";
 
 export interface ScopeRef {
@@ -144,6 +149,11 @@ export function containerInstructions(scope: ScopeRef): string {
     `- Every other site - shared ones like Google Docs, Gmail or Stripe included - falls back to ${where}. If the page belongs to a different project or client than that, pass container to open_url or use new_page_in_container; list_containers shows the names.`,
     "- Clicks and key presses are synthetic, so a click that opens a new tab or window is popup-blocked: open_url the link's href (the click result names it), or pass trusted: true.",
     "- Each tab-open prints which rule chose the container. If it says the session default and the task belongs elsewhere, close that tab and reopen it with container.",
+    "",
+    "Every separate tool call is a full model turn, and those turns, not the browser, are what make browser work slow. Do the most per call:",
+    "- Steps you can already name (open -> wait_for -> click -> fill -> get_page_text): send them as ONE batch call. A step that opens a tab becomes the tab for the steps after it.",
+    "- Several pages to read: ONE read_urls call (background tabs, opened and closed for you).",
+    "- A loop, or a step that needs an earlier result (every link on a page, each row's detail page): ONE run_script call.",
   ].join("\n");
 }
 
@@ -195,7 +205,14 @@ export function redactResponse<T>(response: T): T {
 }
 
 function withRedaction(handler: (...args: any[]) => any): (...args: any[]) => Promise<any> {
-  return async (...args: any[]) => redactResponse(await handler(...args));
+  return async (...args: any[]) => {
+    const raw = await handler(...args);
+    const out = redactResponse(raw);
+    // A tool's machine-readable value (scripting.ts) is page-derived too: mask it the same way,
+    // and carry it onto the redacted copy, which a spread would have dropped.
+    const value = toolValue(raw);
+    return value === undefined ? out : withValue(out, maskValue(value, maskCredentials));
+  };
 }
 
 function fail(err: unknown): ToolResponse {
@@ -975,21 +992,60 @@ export function registerTools(
    * container has no space to go to and opens directly, in whatever space is active.
    */
   async function openTab(url: string, cookieStoreId: string | undefined, active: boolean | undefined): Promise<NewPageResult> {
+    // Inside run_script every tab opened on its behalf, by any tool, is owned by that run, and a
+    // run that is closing opens nothing more.
+    const run = scriptRun.getStore();
+    if (run) {
+      if (run.closing) throw new ZenToolError("BAD_INPUT", "the script has ended; no more tabs open on its behalf");
+      if (++run.opens > SCRIPT_MAX_TAB_OPENS) {
+        throw new ZenToolError("BAD_INPUT", `tab budget reached (${SCRIPT_MAX_TAB_OPENS} tab opens per script)`, "Read fewer pages per script, or split the work.");
+      }
+    }
     const params: { url: string; cookieStoreId?: string; active?: boolean } = {
       url: cookieStoreId ? spaceMarkerUrl(cookieStoreId) : url,
     };
     if (active !== undefined) params.active = active;
     if (cookieStoreId) params.cookieStoreId = cookieStoreId;
     const r = await daemon.call<NewPageResult>(Methods.PagesNew, params);
+    if (run) {
+      run.opened.add(r.tabId);
+      if (run.closing) {
+        // It arrived after the run's cleanup began: close it now rather than strand it.
+        await closeOwnedTab(r.tabId);
+        throw new ZenToolError("BAD_INPUT", "the script ended while this tab was opening; closed it");
+      }
+    }
     if (!cookieStoreId) return r;
     try {
       await daemon.call(Methods.PagesNavigate, { tabId: r.tabId, url });
     } catch (err) {
       // A marker tab left behind is an empty tab in some space the user may not be looking at.
-      await daemon.call(Methods.PagesClose, { tabId: r.tabId }).catch(() => undefined);
+      await closeOwnedTab(r.tabId);
       throw err;
     }
     return { ...r, url };
+  }
+
+  /**
+   * Close a tab this server opened for read_urls or run_script, with the same bookkeeping as
+   * close_page. True when it is gone (closed now, or already closed); false when it may still
+   * be open, so the caller can say so instead of claiming success.
+   */
+  async function closeOwnedTab(tabId: number): Promise<boolean> {
+    scriptRun.getStore()?.opened.delete(tabId);
+    try {
+      await daemon.call(Methods.PagesClose, { tabId });
+    } catch {
+      try {
+        const r = await daemon.call<{ page: PageInfo | null }>(Methods.PagesGet, { tabId });
+        if (r.page) return false;
+      } catch {
+        return false;
+      }
+    }
+    sessionNav.recordTabClosed(tabId);
+    pendingUrls.delete(tabId);
+    return true;
   }
 
   /**
@@ -1270,7 +1326,8 @@ export function registerTools(
         const lines = [`new page tabId=${r.tabId} -> ${url} (${cn})`, decisionLine(decision)];
         if (decision.warning) lines.push(decision.warning);
         if (decision.hint) lines.push(decision.hint);
-        return withNavMeta(ok(lines.join("\n")), { url, navigated: true });
+        return withValue(withNavMeta(ok(lines.join("\n")), { url, navigated: true }),
+          { tabId: r.tabId, url, opened: true, container: r.containerName });
       } catch (err) {
         return fail(err);
       }
@@ -1348,10 +1405,10 @@ export function registerTools(
               if (hidden && exact.discarded && !active) {
                 tail.push("note: that tab is unloaded; navigate_page or select_page reloads it before DOM tools can work.");
               }
-              return withNavMeta(
+              return withValue(withNavMeta(
                 ok([`found tabId=${exact.tabId} -> ${shown} (${exact.containerName ?? "no container"})${where}`, ...tail].join("\n")),
                 { url: shown },
-              );
+              ), { tabId: exact.tabId, url: shown, opened: false });
             }
             // Prefer the tab already in front; otherwise the first in (windowId, index) order,
             // so the choice is deterministic across calls.
@@ -1365,10 +1422,10 @@ export function registerTools(
               tail.push(
                 `reuse: navigated the open ${target.host} tab in this container${hidden ? " in another Zen workspace" : ""} (${candidates.length} matched; was ${was})${active && hidden ? " and focused it (Zen switched workspace)" : ""}`,
               );
-              return withNavMeta(
+              return withValue(withNavMeta(
                 ok([`reused tabId=${pick.tabId} -> ${url} (${pick.containerName ?? "no container"})${where}`, ...tail].join("\n")),
                 { url, navigated: true },
-              );
+              ), { tabId: pick.tabId, url, opened: false });
             }
           }
           tail.push(
@@ -1380,10 +1437,10 @@ export function registerTools(
 
         const r = await openTab(url, decision.container?.cookieStoreId, active);
         noteNavigation(r, url, "open_url");
-        return withNavMeta(
+        return withValue(withNavMeta(
           ok([`new page tabId=${r.tabId} -> ${url} (${r.containerName ?? "no container"})`, ...tail].join("\n")),
           { url, navigated: true },
-        );
+        ), { tabId: r.tabId, url, opened: true, container: r.containerName });
       } catch (err) {
         return fail(err);
       }
@@ -1429,7 +1486,8 @@ export function registerTools(
             `note: ${ruleText(match)} maps this URL to "${match.container}"; opened in "${container.name}" as requested.`,
           );
         }
-        return withNavMeta(ok(lines.join("\n")), { url: r.url, navigated: true });
+        return withValue(withNavMeta(ok(lines.join("\n")), { url: r.url, navigated: true }),
+          { tabId: r.tabId, url, opened: true, container: container.name });
       } catch (err) {
         return fail(err);
       }
@@ -1547,6 +1605,7 @@ export function registerTools(
         await daemon.call(Methods.PagesClose, { tabId: page.tabId });
         sessionNav.recordTabClosed(page.tabId);
         pendingUrls.delete(page.tabId);
+        scriptRun.getStore()?.opened.delete(page.tabId);
         return ok(`closed tabId=${page.tabId} ${page.url}`);
       } catch (err) {
         return fail(err);
@@ -1691,8 +1750,8 @@ export function registerTools(
         noteSelection(page);
         noteNavigation(result, href, "open_link_in_tab");
         const reason = decision ? decisionLine(decision) : "source container " + (page.containerName ?? store);
-        return withNavMeta(ok(`new page tabId=${result.tabId} -> ${redactUrl(href)} from tabId=${page.tabId} (${reason})`),
-          { url: href, navigated: true });
+        return withValue(withNavMeta(ok(`new page tabId=${result.tabId} -> ${redactUrl(href)} from tabId=${page.tabId} (${reason})`),
+          { url: href, navigated: true }), { tabId: result.tabId, url: redactUrl(href), opened: true, container: result.containerName });
       } catch (err) { return fail(err); }
     },
   );
@@ -2046,7 +2105,7 @@ export function registerTools(
               ? result
               : JSON.stringify(result, null, 2);
         const hint = reviewed.note;
-        return ok(withResponseBudget(text, maxBytes).text + (hint ? `\n${hint}` : ""));
+        return withValue(ok(withResponseBudget(text, maxBytes).text + (hint ? `\n${hint}` : "")), result ?? null);
       } catch (err) {
         return fail(err);
       }
@@ -2191,7 +2250,7 @@ export function registerTools(
         const params: { tabId: number; selector?: string } = { tabId: page.tabId };
         if (selector) params.selector = selector;
         const r = await daemon.call<GetPageTextResult>(Methods.DomGetPageText, params);
-        return withNavMeta(ok(withResponseBudget(r.text, maxBytes).text), { url: page.url });
+        return withValue(withNavMeta(ok(withResponseBudget(r.text, maxBytes).text), { url: page.url }), r.text);
       } catch (err) {
         return fail(err);
       }
@@ -2251,7 +2310,7 @@ export function registerTools(
           if (header.length > 0) body = header.join("\n") + "\n\n";
         }
         body += r.markdown ?? "";
-        return ok(withResponseBudget(body, maxBytes).text);
+        return withValue(ok(withResponseBudget(body, maxBytes).text), body);
       } catch (err) {
         return fail(err);
       }
@@ -3478,12 +3537,262 @@ export function registerTools(
     },
   );
 
+  // ---- read_urls: many pages, one call ----------------------------------------------------
+  /** Wait for a freshly opened tab to load a real page, then for its controls to settle. */
+  async function waitForLoaded(tabId: number, timeoutMs: number): Promise<string | undefined> {
+    const deadline = Date.now() + timeoutMs;
+    let state = "";
+    while (Date.now() < deadline) {
+      try {
+        const r = await daemon.call<EvaluateScriptResult>(Methods.DomEvaluate, {
+          tabId,
+          code: "return [document.readyState, location.href];",
+        });
+        if (Array.isArray(r.result) && /^https?:/i.test(String(r.result[1]))) {
+          state = String(r.result[0]);
+          if (state === "complete") break;
+        }
+      } catch {
+        // about:blank (the space marker) and mid-navigation probes fail; keep polling.
+      }
+      await sleep(150);
+    }
+    if (state === "") return "page never loaded";
+    const left = deadline - Date.now();
+    if (left <= 0) return state === "complete" ? undefined : `still ${state} at the time limit; read what was there`;
+    try {
+      await waitForStable(daemon, tabId, 300, Math.min(left, 3000));
+    } catch {
+      return "page kept re-rendering; read what was there";
+    }
+    return undefined;
+  }
+
+  interface ReadUrlResult {
+    url: string;
+    container: string | null;
+    text?: string;
+    note?: string;
+    error?: string;
+  }
+
+  async function readOneUrl(
+    url: string,
+    o: { container?: string; as: "text" | "markdown"; selector?: string; timeoutMs: number },
+    unclosed: number[],
+  ): Promise<ReadUrlResult> {
+    if (!/^https?:\/\//i.test(url) || !URL.canParse(url)) return { url, container: null, error: "not an http(s) URL" };
+    if (nav.defaultHuman(url)) {
+      // Signed-in social sites get read-only pacing and notices per load (careful-hosts.ts); a
+      // bulk background read would skip all of it.
+      return { url, container: null, error: "careful site: open it with open_url, one page at a time, so its pacing rules apply" };
+    }
+    let decision: ContainerDecision;
+    try {
+      decision = await decideContainer(url, o.container);
+    } catch (err) {
+      return { url, container: null, error: err instanceof Error ? err.message : String(err) };
+    }
+    const containerName = decision.container?.name ?? null;
+    let tab: NewPageResult | undefined;
+    let closed = true;
+    try {
+      // Always a new background tab: a bulk read never navigates one of the user's tabs.
+      tab = await openTab(url, decision.container?.cookieStoreId, false);
+      noteNavigation(tab, url, "read_urls");
+      const note = await waitForLoaded(tab.tabId, o.timeoutMs);
+      if (note === "page never loaded") return { url, container: containerName, error: `${note} within ${o.timeoutMs} ms` };
+      if (o.as === "markdown") {
+        const r = await daemon.call<ReadPageResult>(Methods.DomReadPage, { tabId: tab.tabId });
+        if (r.ok) {
+          const head = r.title ? `# ${r.title}\n\n` : "";
+          return { url, container: containerName, text: maskCredentials(head + (r.markdown ?? "")), ...(note ? { note } : {}) };
+        }
+        // No article (a dashboard, a list): fall back to the page text rather than failing.
+      }
+      const params: { tabId: number; selector?: string } = { tabId: tab.tabId };
+      if (o.selector) params.selector = o.selector;
+      const r = await daemon.call<GetPageTextResult>(Methods.DomGetPageText, params);
+      const fellBack = o.as === "markdown" ? "no article found; page text instead" : undefined;
+      const notes = [note, fellBack].filter(Boolean).join("; ");
+      // Masked here, before any cap cuts the text: a key split by the cut is unrecognisable.
+      return { url, container: containerName, text: maskCredentials(r.text), ...(notes ? { note: notes } : {}) };
+    } catch (err) {
+      return { url, container: containerName, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      if (tab) closed = await closeOwnedTab(tab.tabId);
+      if (!closed && tab) unclosed.push(tab.tabId);
+    }
+  }
+
+
+  plain.registerTool(
+    "read_urls",
+    {
+      title: "Read many pages in one call",
+      description:
+        "Read up to 20 URLs in ONE call instead of open_url + get_page_text per page. Each URL opens in its own new background tab, in the container its route picks (or `container`), waits for the page to load and settle, is read, and is closed again - none of the user's tabs is touched. Results come back in the order given, one section per URL, with failures named per URL instead of failing the call. as=markdown uses Readability (main article) and falls back to page text on pages with no article.",
+      inputSchema: {
+        urls: z.array(z.string()).min(1).max(20).describe("http(s) URLs, read in this order"),
+        as: z.enum(["text", "markdown"]).optional().describe("text (default): visible text. markdown: main article via Readability."),
+        selector: z.string().optional().describe("Read only this CSS subtree (text mode)"),
+        container: z.string().optional().describe("Exact container for every URL, overriding routes and the session default"),
+        concurrency: z.number().int().min(1).max(5).optional().describe("Tabs open at once (default 3)"),
+        maxBytesPerPage: z.number().int().positive().optional().describe("Per-page cap in the text shown (default 8000)"),
+        timeoutMs: z.number().int().positive().max(60_000).optional().describe("Per-page load limit (default 15000)"),
+      },
+    },
+    async ({ urls, as, selector, container, concurrency, maxBytesPerPage, timeoutMs }: {
+      urls: string[]; as?: "text" | "markdown"; selector?: string; container?: string;
+      concurrency?: number; maxBytesPerPage?: number; timeoutMs?: number;
+    }) => {
+      const results: ReadUrlResult[] = new Array(urls.length);
+      const unclosed: number[] = [];
+      const o = { container, as: as ?? "text", selector, timeoutMs: timeoutMs ?? 15_000 } as const;
+      let next = 0;
+      const worker = async () => {
+        while (next < urls.length) {
+          const i = next++;
+          results[i] = await readOneUrl(urls[i]!, o, unclosed);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(concurrency ?? 3, urls.length) }, worker));
+      const cap = maxBytesPerPage ?? 8000;
+      const sections = results.map((r, i) => {
+        const head = `## [${i + 1}/${urls.length}] ${redactUrl(r.url)} (${r.container ?? "no container"})`;
+        if (r.error) return `${head}\nFAILED: ${r.error}`;
+        const text = r.text ?? "";
+        const shown = text.length > cap ? `${text.slice(0, cap)}\n… (${text.length - cap} more chars; read this one alone, or pass maxBytesPerPage)` : text;
+        return `${head}${r.note ? `\nnote: ${r.note}` : ""}\n${shown}`;
+      });
+      const failed = results.filter((r) => r.error).length;
+      const left = unclosed;
+      const closing = left.length ? `COULD NOT CLOSE tabId ${left.join(", ")} (close_page them)` : "all tabs closed";
+      // Per-URL failures are results, not a failed call: zen.read hands every record back.
+      const out = ok(`${urls.length - failed}/${urls.length} read, ${closing}\n\n${sections.join("\n\n")}`);
+      return withValue(out, results.map((r) => ({ ...r, url: redactUrl(r.url) })));
+    },
+  );
+
+  // ---- run_script: loops over this server's tools, one call -------------------------------
+  plain.registerTool(
+    "run_script",
+    {
+      title: "Run a script over Zen tools",
+      description:
+        "Run JavaScript that calls this server's tools in a loop, in ONE call, when later steps depend on earlier results (visit every link on a page, read each row's detail page, fill a form per item). The code is the body of an async function: use await and `return` the data you want back (JSON). It runs outside the page - no `document` - in an isolated context with only `zen` and `console`. API (tab = a tabId number or {tabId}): zen.open(url, {container, keep}) -> {tabId, url} (always a NEW background tab); zen.text(tab, selector?) -> string; zen.markdown(tab) -> string; zen.read(urls, {as, selector}) -> [{url, text, error}] (opens/closes its own tabs); zen.links(tab, contains?, selector?) -> [absolute hrefs]; zen.eval(tab, es5Code) -> value (evaluate_script rules: synchronous, use return); zen.click(tab, selector); zen.fill(tab, selector, value); zen.select(tab, selector, label); zen.press(tab, key); zen.wait(tab, {condition, ...}); zen.snapshot(tab) -> text; zen.close(tab); zen.keep(tab); zen.sleep(ms); zen.call(toolName, args) for any other tool -> its value or text. Every call runs exactly as the direct tool call would (routing, careful sites, redaction). A tool error rejects - wrap in try/catch to continue. Tabs the script opened are closed when it ends unless zen.keep(tab). Not allowed from a script: fill_secret, use_saved_login, cookie and storage tools, set_default_container, set_agent_mode, nav_memory_forget, batch. Limits: timeoutMs (default 120000, max 300000), 200 zen calls.",
+      inputSchema: {
+        code: z.string().min(1).max(50_000).describe("Body of an async function. `return` the result."),
+        timeoutMs: z.number().int().positive().max(SCRIPT_MAX_TIMEOUT_MS).optional(),
+      },
+    },
+    async ({ code, timeoutMs }: { code: string; timeoutMs?: number }) => {
+      if (runningScripts >= SCRIPT_MAX_CONCURRENT_RUNS) {
+        return fail(new ZenToolError("BAD_INPUT", `${runningScripts} scripts are already running in this session`, "Wait for one to finish."));
+      }
+      runningScripts++;
+      const run: ScriptRunContext = { opened: new Set<number>(), closing: false, opens: 0 };
+      const notes = new Set<string>();
+      try {
+        const result = await scriptRun.run(run, async () => {
+          const r = await runScriptInWorker(code, {
+            timeoutMs: timeoutMs ?? SCRIPT_DEFAULT_TIMEOUT_MS,
+            maxCalls: SCRIPT_MAX_CALLS,
+            onCall: (tool, args) => scriptCall(run, notes, tool, args),
+          });
+          // Every exit, not only a timeout: stop new opens, let calls still in flight land (a
+          // late open closes itself, see openTab), then close what the run still owns.
+          run.closing = true;
+          await Promise.race([Promise.allSettled(r.inFlight), sleep(SCRIPT_DRAIN_MS)]);
+          return r;
+        });
+        let closed = 0;
+        const stuck: number[] = [];
+        for (const tabId of [...run.opened]) {
+          if (await closeOwnedTab(tabId)) closed++;
+          else stuck.push(tabId);
+        }
+        const lines: string[] = [];
+        lines.push(
+          `${result.ok ? "done" : result.timedOut ? "TIMED OUT" : "FAILED"}: ${result.calls} zen call(s) in ${result.elapsedMs} ms${closed ? `, closed ${closed} tab(s) it opened` : ""}`,
+        );
+        if (stuck.length) lines.push(`COULD NOT CLOSE tabId ${stuck.join(", ")} (close_page them)`);
+        if (result.error) lines.push(`error: ${result.error}`);
+        if (notes.size) lines.push("notes from the tools it called:", ...[...notes].slice(0, 20).map((n) => `- ${n}`));
+        if (result.logs.length) lines.push("console:", ...result.logs);
+        if (result.ok) lines.push("result:", result.result === undefined ? "(no return value)" : JSON.stringify(result.result, null, 2));
+        // Mask before the cap, so a key cut at the boundary is still recognised.
+        let body = maskCredentials(lines.join("\n"));
+        if (body.length > SCRIPT_MAX_OUTPUT) body = `${body.slice(0, SCRIPT_MAX_OUTPUT)}\n… (output cut at ${SCRIPT_MAX_OUTPUT} chars; return less)`;
+        const out = ok(body);
+        if (!result.ok) out.isError = true;
+        return result.ok ? withValue(out, result.result ?? null) : out;
+      } finally {
+        runningScripts--;
+      }
+    },
+  );
+
+  let runningScripts = 0;
+
+  /** One zen.* call from a script: the same handler a direct call runs, plus the script's rules. */
+  async function scriptCall(run: ScriptRunContext, notes: Set<string>, tool: string, args: Record<string, unknown>): Promise<unknown> {
+    if (run.closing) throw new Error("the script has ended");
+    if (tool === "__keep") {
+      if (typeof args.tabId === "number") run.opened.delete(args.tabId);
+      return null;
+    }
+    const blocked = SCRIPT_BLOCKED.get(tool);
+    if (blocked) throw new Error(`${tool} is not available in run_script (${blocked}); call it directly`);
+    const entry = registry.get(tool);
+    if (!entry) throw new Error(`unknown tool "${tool}"`);
+    const parsed = entry.schema.safeParse(args);
+    if (!parsed.success) {
+      throw new Error(`invalid arguments for ${tool}: ${parsed.error.issues.map((x) => `${x.path.join(".") || "(args)"}: ${x.message}`).join("; ")}`);
+    }
+    await refuseCarefulInScript(tool, parsed.data as Record<string, unknown>);
+    const result = (await entry.handler(parsed.data, undefined)) as ToolResponse;
+    const text = (result.content ?? []).filter((c) => c.type === "text").map((c) => (c as TextContent).text).join("\n");
+    if (result.isError) throw new Error(text || `${tool} failed`);
+    const value = toolValue(result) as Record<string, unknown> | undefined;
+    if (OPENS_TAB.has(tool) && value && typeof value.tabId === "number") {
+      // The routing decision, hints and account notes ride on the text; a script only sees the
+      // value, so keep them for the run's report.
+      for (const line of text.split("\n").slice(1)) if (line.trim()) notes.add(truncateOneLine(line, 300));
+      const note = await waitForLoaded(value.tabId, OPEN_LOAD_TIMEOUT_MS);
+      if (note) value.note = note;
+    }
+    return value === undefined ? text : value;
+  }
+
+  /**
+   * Careful sites (signed-in social) stay single-call: their pacing notices and counters are
+   * written for a model reading each load, which a loop does not do.
+   */
+  async function refuseCarefulInScript(tool: string, args: Record<string, unknown>): Promise<void> {
+    const urls: string[] = [];
+    if (typeof args.url === "string") urls.push(args.url);
+    if (Array.isArray(args.urls)) for (const u of args.urls) if (typeof u === "string") urls.push(u);
+    if (typeof args.tabId === "number" || typeof args.pageIdx === "number") {
+      try {
+        const page = await resolveTarget(daemon, { tabId: args.tabId as number | undefined, pageIdx: args.pageIdx as number | undefined });
+        urls.push(effectivePageUrl(page));
+      } catch {
+        // The tool itself will report a bad target.
+      }
+    }
+    // read_urls refuses careful sites per URL on its own.
+    if (tool === "read_urls") return;
+    const careful = urls.find((u) => nav.defaultHuman(u));
+    if (careful) throw new Error(`${tool} on a careful site (${redactUrl(careful)}) is not available in run_script; use single tool calls there so its pacing rules apply`);
+  }
+
   plain.registerTool(
     "batch",
     {
       title: "Run several tools in one call",
       description:
-        "Run up to 25 of this server's tools in order, in ONE call, and get every step's result back together. Use it whenever you can already name the next steps: click, fill, select, wait_for, then read the result. Each step is validated and run exactly as the direct tool call would be (same output, same page line after a click). Stops at the first failing step unless continueOnError is true; the failed step and the steps it skipped are named. tabId, when given here, is used by every step that takes a tab and names none.",
+        "Run up to 25 of this server's tools in order, in ONE call, and get every step's result back together. Use it whenever you can already name the next steps: click, fill, select, wait_for, then read the result. A step that opens a tab (open_url, new_page, new_page_in_container, open_link_in_tab) becomes the tab for every later step that names no tabId, so open -> wait_for -> get_page_text is one batch. When a later step needs something only an earlier result tells you (a link list, a row count), use run_script instead. Each step is validated and run exactly as the direct tool call would be (same output, same page line after a click). Stops at the first failing step unless continueOnError is true; the failed step and the steps it skipped are named. tabId, when given here, is used by every step that takes a tab and names none.",
       inputSchema: {
         steps: z
           .array(
@@ -3501,11 +3810,17 @@ export function registerTools(
     async (
       { steps, tabId, continueOnError }: { steps: Array<{ tool: string; args?: Record<string, unknown> }>; tabId?: number; continueOnError?: boolean },
       extra: unknown,
-    ) => runBatch(registry, steps, { tabId, continueOnError: continueOnError === true }, extra),
+    ) => runBatch(registry, steps, {
+      tabId,
+      continueOnError: continueOnError === true,
+      afterOpen: (id) => waitForLoaded(id, OPEN_LOAD_TIMEOUT_MS),
+    }, extra),
   );
 }
 
 const BATCH_MAX_STEPS = 25;
+/** How long batch and run_script wait for a tab they just opened to load before going on. */
+const OPEN_LOAD_TIMEOUT_MS = 15_000;
 
 interface BatchEntry {
   schema: z.ZodTypeAny;
@@ -3522,13 +3837,17 @@ function batchEntry(config: unknown, handler: (...args: any[]) => Promise<any>):
 export async function runBatch(
   registry: Map<string, BatchEntry>,
   steps: Array<{ tool: string; args?: Record<string, unknown> }>,
-  opts: { tabId?: number; continueOnError: boolean },
+  opts: { tabId?: number; continueOnError: boolean; afterOpen?: (tabId: number) => Promise<string | undefined> },
   extra: unknown,
 ): Promise<ToolResponse> {
   const content: ToolResponse["content"] = [];
   const total = steps.length;
   let failed = 0;
   let ran = 0;
+  // A step that opens a tab becomes the default for the steps after it, so open -> act -> read
+  // fits in one batch without knowing the new tabId in advance. A step naming its own tabId or
+  // pageIdx is untouched.
+  let defaultTab = opts.tabId;
   for (let i = 0; i < total; i++) {
     const step = steps[i]!;
     const label = `[${i + 1}/${total}] ${step.tool}`;
@@ -3544,8 +3863,11 @@ export async function runBatch(
       );
     } else {
       const raw: Record<string, unknown> = { ...(step.args ?? {}) };
-      if (entry.takesTab && opts.tabId !== undefined && raw.tabId === undefined && raw.pageIdx === undefined) {
-        raw.tabId = opts.tabId;
+      // select_page can also pick by url or title; a default tab must not override that.
+      const addressed = raw.tabId !== undefined || raw.pageIdx !== undefined ||
+        (step.tool === "select_page" && (raw.url !== undefined || raw.title !== undefined));
+      if (entry.takesTab && defaultTab !== undefined && !addressed) {
+        raw.tabId = defaultTab;
       }
       const parsed = entry.schema.safeParse(raw);
       if (!parsed.success) {
@@ -3572,6 +3894,20 @@ export async function runBatch(
       }
     }
     if (first) content.push({ type: "text", text: `${label}${isError ? " FAILED" : ""}: (no output)` });
+    const opened = !isError && OPENS_TAB.has(step.tool) ? (toolValue(result) as { tabId?: unknown; opened?: unknown } | undefined) : undefined;
+    if (opened && typeof opened.tabId === "number" && opened.opened !== true) {
+      // A reused tab is the user's: never make it the implicit target of later steps (a
+      // close_page there would close it).
+      if (i + 1 < total) content.push({ type: "text", text: `(tabId=${opened.tabId} was already open, so later steps don't default to it; name it with tabId if you mean it)` });
+    } else if (opened && typeof opened.tabId === "number" && opened.tabId !== defaultTab) {
+      defaultTab = opened.tabId;
+      if (i + 1 < total) {
+        // A new tab sits on its space marker (about:blank) until the load commits, where every
+        // DOM tool refuses it; let it load before the next step reaches it.
+        const note = opts.afterOpen ? await opts.afterOpen(defaultTab) : undefined;
+        content.push({ type: "text", text: `(later steps without a tabId use tabId=${defaultTab}${note ? `; ${note}` : ""})` });
+      }
+    }
     if (isError && !opts.continueOnError) {
       const skipped = steps.slice(i + 1).map((s) => s.tool);
       if (skipped.length) content.push({ type: "text", text: `stopped: ${skipped.length} step(s) not run (${skipped.join(", ")})` });

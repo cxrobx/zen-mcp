@@ -1,5 +1,35 @@
 # Changelog
 
+## `read_urls`, `run_script`, and `batch` follows the tab it opens (2026-12-19, server only)
+
+`batch` was rarely used: the MCP instructions never mentioned it, and it could not use an
+earlier result.
+
+- The MCP instructions now say to do the most per call, and name `batch`, `read_urls` and
+  `run_script`.
+- `batch`: a step that opens a NEW tab becomes the tab for the steps after it that name none, after
+  waiting up to 15 s for the load (a fresh container tab sits on its `about:blank` space marker,
+  where every DOM tool refuses it). A reused tab is the user's and never becomes the default.
+  `select_page` by url or title is no longer overridden by a default tab.
+- New `read_urls`: up to 20 URLs in one call, each in a new background tab in its routed
+  container, waited on, read as text or Markdown, and closed in a `finally`. Order kept, failures
+  per URL (an all-failed call is still a result). Careful sites are refused per URL. Text is
+  masked before any cap, and a tab that would not close is named instead of claimed closed.
+- New `run_script`: an agent's loop over the tools, in a worker thread and a fresh `node:vm`
+  context. Every call runs through the registered handler; credentials, cookies, storage and the
+  session switches are not callable from a script, and neither is any tool on a careful site.
+  Tab ownership is tracked in `openTab` through AsyncLocalStorage, so every tab opened on the
+  run's behalf (by any tool, `revisit_page` included) is closed at the end, an open still in
+  flight closes itself when it lands, and a closing run opens nothing more. `zen.open` always
+  opens a new, unfocused tab whatever options it is passed. Limits: time (terminate stops a busy
+  loop), 200 calls, 60 tab opens, 4 calls at once, 2 runs per session, and output and result caps
+  enforced inside the worker. Routing notes from the tools it called are kept in its report.
+- Tools that open a tab, `get_page_text`, `read_page` and `evaluate_script` carry a
+  machine-readable value (`scripting.ts`), masked like their text: every string and key, then the
+  whole value as JSON (a key split across fields), failing closed past depth 20.
+- Tests: `npm run test:scripting` (stub extension). Live: `node scripts/probe-scripting.mjs`
+  (read-only public pages; asserts the open-tab set is unchanged).
+
 ## Extension 0.0.31: human-mode code runs out of the page's reach (2026-12-18)
 
 - The human-mode helpers (typing, clicks, hover, mouse paths, scroll bursts, link and reading

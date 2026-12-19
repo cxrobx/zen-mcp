@@ -75,7 +75,7 @@ claude mcp add zen-ext -s user -- node /abs/path/to/zen-mcp/server/dist/index.js
 
 ## What it does
 
-The current surface is **53 tools** (49 browser tools plus 4 local navigation-memory tools). Per-tab tools take a durable `tabId` (or a positional `pageIdx`; see [addressing tabs](docs/tools.md#addressing-tabs-tabid-vs-pageidx)).
+The current surface is **55 tools** (51 browser tools plus 4 local navigation-memory tools). Per-tab tools take a durable `tabId` (or a positional `pageIdx`; see [addressing tabs](docs/tools.md#addressing-tabs-tabid-vs-pageidx)).
 
 | Bucket | Tools |
 |---|---|
@@ -85,7 +85,8 @@ The current surface is **53 tools** (49 browser tools plus 4 local navigation-me
 | **DOM actions** | `click_by_uid`, `hover_by_uid`, `fill_by_uid`, `fill_form_by_uid`, `drag_by_uid_to_uid`, `click`, `move_mouse`, `hover`, `fill`, `fill_secret`, `use_saved_login`, `type`, `drag`, `select_option`, `press_key`, `reading_pause`, `scroll` |
 | **Cookies/storage** | `get_cookies`, `set_cookies`, `clear_cookies`, `get_storage`, `set_storage`, `clear_storage` |
 | **Network** | `get_network_requests` (click results also list the requests a click sent) |
-| **Batch & diagnostics** | `batch`, `set_agent_mode`, `get_firefox_info` |
+| **Fewer calls** | `batch` (named steps; follows a tab it opens), `read_urls` (many pages, background tabs), `run_script` (loops over the tools) |
+| **Diagnostics** | `set_agent_mode`, `get_firefox_info` |
 | **Navigation memory** | `get_domain_playbook`, `nav_memory_feedback`, `nav_memory_stats`, `nav_memory_forget` |
 
 - **Container routing.** A host → container table, plus per-directory defaults, decides which cookie jar a URL opens in, and `open_url` reuses the tab already open there. See [docs/container-routing.md](docs/container-routing.md).
