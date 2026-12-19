@@ -46,9 +46,34 @@ test("code not about login fields -> no hint even if the shape matches", () => {
 
 test("a JSON-string check with an empty password -> hint", () => {
   assert.equal(
-    autofillPendingHint("return JSON.stringify(password)", JSON.stringify([["password", false, false]])),
+    autofillPendingHint("return JSON.stringify([...document.querySelectorAll('[type=password]')].map(p => [p.type, p.value.length > 0]))", JSON.stringify([["password", false, false]])),
     AUTOFILL_PENDING_HINT,
   );
+});
+
+test("scripts that only mention passwords are not login checks", () => {
+  const empty = [["password", false, false]];
+  // filters password fields OUT, as a form read-back does
+  assert.equal(autofillPendingHint("return [...document.querySelectorAll('input')].filter(i => i.type!=='password').map(i => i.name)", empty), "");
+  // reads page text that happens to say "password"
+  assert.equal(autofillPendingHint("return document.body.innerText.includes('Enter your password')", empty), "");
+  // sets an unrelated autocomplete attribute
+  assert.equal(autofillPendingHint("document.querySelector('#q').setAttribute('autocomplete','off'); return 1", empty), "");
+});
+
+test("each real login-check form is recognised", () => {
+  const empty = [["password", false, false]];
+  for (const code of [
+    "return [...document.querySelectorAll('input')].map(i => [i.type, i.value.length>0, i.matches(':autofill')])",
+    "return document.querySelector('input[type=password]').value.length",
+    'return document.querySelector(\'[type="password"]\').value.length',
+    "return [...document.querySelectorAll('input')].filter(i => i.type === 'password').map(i => [i.type, i.value.length>0])",
+    "return [...document.querySelectorAll('input')].filter(i => 'password' == i.type).length",
+    "return [...document.querySelectorAll('input')].filter(i => i.getAttribute('type')==='password').length",
+    "return document.querySelector('[autocomplete=current-password]').value.length",
+  ]) {
+    assert.equal(autofillPendingHint(code, empty), AUTOFILL_PENDING_HINT, code);
+  }
 });
 
 // --- background tabs (2026-12-18: Google sign-in empty in a background tab, filled once selected)

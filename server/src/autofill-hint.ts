@@ -14,7 +14,23 @@ export const AUTOFILL_PENDING_HINT =
   "subdomain is never autofilled and shows ONLY in the browser's own dropdown on the focused " +
   "field, which no snapshot, script or screenshot_page can see; use_saved_login opens and reads it.";
 
-const MENTIONS_LOGIN = /password|:autofill|autocomplete/i;
+// A script counts as a login check only when it selects or tests a password field, not when it
+// merely contains the word. The old /password|:autofill|autocomplete/ fired on scripts that filter
+// password fields OUT (`i.type!=='password'`), read a page's text that says "Enter your password",
+// or set an autocomplete attribute, so the note showed up on Gmail and Squarespace work that had
+// nothing to do with a login (2026-12-18).
+const LOGIN_CHECK_PATTERNS: RegExp[] = [
+  /:autofill\b/, // i.matches(':autofill')
+  /\[\s*type\s*=\s*["']?password["']?\s*\]/i, // input[type=password], [type="password"]
+  /\.type\s*===?\s*["']password["']/, // i.type === 'password' (a positive test, not !==)
+  /["']password["']\s*===?\s*[\w$.\[\]]+\.type\b/, // 'password' === i.type
+  /getAttribute\(\s*["']type["']\s*\)\s*===?\s*["']password["']/,
+  /\[\s*autocomplete\s*[*^$|~]?=\s*["']?(?:current|new)-password/i, // [autocomplete=current-password]
+];
+
+function looksLikeLoginCheck(code: string): boolean {
+  return LOGIN_CHECK_PATTERNS.some((re) => re.test(code));
+}
 
 /** True when `v` describes a password input that has no value. */
 function isEmptyPasswordEntry(v: unknown): boolean {
@@ -52,7 +68,7 @@ function containsEmptyPassword(v: unknown, depth = 0): boolean {
  * `type: "password"` metadata stays quiet.
  */
 export function autofillPendingHint(code: string, result: unknown): string {
-  if (!MENTIONS_LOGIN.test(code)) return "";
+  if (!looksLikeLoginCheck(code)) return "";
   return containsEmptyPassword(asParsed(result)) ? AUTOFILL_PENDING_HINT : "";
 }
 
@@ -112,7 +128,7 @@ export function parseLoginState(v: unknown): LoginState | null {
 }
 
 export function isLoginCheck(code: string): boolean {
-  return MENTIONS_LOGIN.test(code);
+  return looksLikeLoginCheck(code);
 }
 
 export interface LoginCheckDeps {

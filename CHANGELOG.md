@@ -1,5 +1,14 @@
 # Changelog
 
+## evaluate_script: only a real login check gets the autofill note (2026-12-18, server only)
+
+- A script now counts as a login check only when it selects or tests a password field
+  (`:autofill`, `[type=password]`, `x.type === 'password'`, `getAttribute('type')`, or
+  `[autocomplete=current-password|new-password]`), not when its text merely contains
+  `password` or `autocomplete`. The old match fired on scripts that filter password fields out
+  (`i.type!=='password'`), read page text saying "Enter your password", or set an unrelated
+  `autocomplete`, and appended the note (plus a foreground attempt) to Gmail and Squarespace work.
+
 ## evaluate_script: a login check on a background tab foregrounds it (2026-12-18, server only)
 
 - Firefox never autofills a login form in a background tab: `LoginManagerChild` queues every
