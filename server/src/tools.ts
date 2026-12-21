@@ -215,7 +215,17 @@ function withRedaction(handler: (...args: any[]) => any): (...args: any[]) => Pr
   };
 }
 
+export function missingTargetHint(err: unknown): string | undefined {
+  if (!(err instanceof Error)) return;
+  if (/uid .+not found in snapshot|element not found|no element matched|selector .+not found/i.test(err.message)) {
+    return "Target unavailable. Run take_snapshot on the intended tab, check the frame and use a fresh UID or locator. Confirm visibility before retrying.";
+  }
+}
+
 function fail(err: unknown): ToolResponse {
+  const hint = missingTargetHint(err);
+  if (hint) return { isError: true, content: [{ type: "text", text: hint }] };
+
   if (err instanceof ZenToolError) {
     return { isError: true, content: [{ type: "text", text: err.toToolText() }] };
   }
@@ -878,6 +888,16 @@ function formatCookieFailures(
     .join(", ")}`;
 }
 
+// A deferred client may see only tool names and descriptions until schema discovery.
+export function withRequiredFields(config: unknown): unknown {
+  const def = config as { description?: string; inputSchema?: Record<string, z.ZodTypeAny> };
+  const required = Object.entries(def.inputSchema ?? {})
+    .filter(([, value]) => typeof value?.isOptional === "function" && !value.isOptional())
+    .map(([key]) => key);
+  if (!required.length) return config;
+  return { ...def, description: `${def.description ?? ""} Required fields: ${required.join(", ")}.` };
+}
+
 export function registerTools(
   mcp: McpServer,
   daemon: DaemonClient,
@@ -904,7 +924,7 @@ export function registerTools(
     registerTool(name: string, config: unknown, handler: (...args: any[]) => any): unknown {
       const wrapped = withRedaction(nav.wrap(name, handler));
       registry.set(name, batchEntry(config, wrapped));
-      return (mcp.registerTool as any)(name, config, wrapped);
+      return (mcp.registerTool as any)(name, withRequiredFields(config), wrapped);
     },
   };
   // The nav-memory tools stay out of nav capture, but not out of redaction.
@@ -912,7 +932,7 @@ export function registerTools(
     registerTool(name: string, config: unknown, handler: (...args: any[]) => any): unknown {
       const wrapped = withRedaction(handler);
       registry.set(name, batchEntry(config, wrapped));
-      return (mcp.registerTool as any)(name, config, wrapped);
+      return (mcp.registerTool as any)(name, withRequiredFields(config), wrapped);
     },
   };
 
