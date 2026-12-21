@@ -147,6 +147,12 @@ export interface SnapshotUidEntry {
   css: string;
   xpath?: string;
   frameId?: number;
+  /**
+   * Fingerprint of the element the snapshot saw (tag, role, name, row text). Every uid
+   * action recomputes it in the page and refuses when it differs: a positional selector
+   * that now names another row is the wrong-row click this exists to stop.
+   */
+  fp?: string;
 }
 
 export interface SnapshotNode {

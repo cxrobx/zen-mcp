@@ -3,6 +3,7 @@ import {
   type CreateSnapshotResult,
 } from "./types.js";
 import { walkTree, type TreeWalkerOptions } from "./treeWalker.js";
+import { checkUid, type UidCheckResult } from "./fingerprint.js";
 
 declare global {
   interface Window {
@@ -65,3 +66,11 @@ function createSnapshot(
 }
 
 window.__zenExtMcpCreateSnapshot = createSnapshot;
+
+declare global {
+  interface Window {
+    __zenExtMcpCheckUid?: (selector: string, fingerprint: string) => UidCheckResult;
+  }
+}
+
+window.__zenExtMcpCheckUid = checkUid;

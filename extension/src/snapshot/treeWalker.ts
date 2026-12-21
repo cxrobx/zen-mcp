@@ -11,6 +11,7 @@ import {
   getComputedProperties,
 } from './attributeCollector.js';
 import { generateCssSelector, generateXPath } from './selectorGenerator.js';
+import { elementFingerprint } from './fingerprint.js';
 
 /**
  * Configuration
@@ -173,7 +174,7 @@ export function walkTree(
     const css = generateCssSelector(el);
     const xpath = generateXPath(el);
 
-    uidMap.push({ uid, css, xpath });
+    uidMap.push({ uid, css, xpath, fp: elementFingerprint(el) });
 
     // Collect attributes
     const htmlEl = el as HTMLElement;

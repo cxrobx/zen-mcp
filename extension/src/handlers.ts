@@ -264,6 +264,7 @@ async function loadSnapshotCache(tabId: number): Promise<Map<string, SnapshotUid
         css: entry.css,
         ...(typeof entry.xpath === "string" ? { xpath: entry.xpath } : {}),
         ...(typeof entry.frameId === "number" ? { frameId: entry.frameId } : {}),
+        ...(typeof entry.fp === "string" ? { fp: entry.fp } : {}),
       });
     }
   }
@@ -543,6 +544,55 @@ async function lookupUidEntry(tabId: number, uid: string): Promise<SnapshotUidEn
   const entry = map.get(uid);
   if (!entry) throw new Error(`uid "${uid}" not found in snapshot for tabId=${tabId}`);
   return entry;
+}
+
+type UidCheck =
+  | { ok: true }
+  | { ok: false; reason: "changed" | "not_found" | "ambiguous" | "invalid"; matches?: number }
+  | { ok: "unchecked" };
+
+// A uid's selector may be positional, so between take_snapshot and the action a re-sorted
+// list or a new row can make it name a DIFFERENT element that is still unique. The snapshot
+// stored a fingerprint of the element it saw (snapshot/fingerprint.ts); recompute it in the
+// page right before acting and refuse on any difference. Entries without one (a snapshot
+// persisted by an older extension) are acted on as before.
+async function lookupUidForAction(tabId: number, uid: string): Promise<SnapshotUidEntry> {
+  const entry = await lookupUidEntry(tabId, uid);
+  if (!entry.fp) return entry;
+  try {
+    await withTimeout(
+      browser.scripting.executeScript({
+        target: typeof entry.frameId === "number" ? { tabId, frameIds: [entry.frameId] } : { tabId },
+        files: ["snapshot/inject.js"],
+        world: "MAIN" as browser.scripting.ExecutionWorld,
+      }),
+      EXECUTE_SCRIPT_TIMEOUT_MS,
+      `snapshot injection did not finish within ${EXECUTE_SCRIPT_TIMEOUT_MS}ms`,
+    );
+  } catch (err) {
+    throw await scriptError(tabId, err);
+  }
+  const check = await executeInMain<UidCheck>(
+    tabId,
+    (selector, fp) => {
+      const fn = (window as unknown as {
+        __zenExtMcpCheckUid?: (s: string, f: string) => UidCheck;
+      }).__zenExtMcpCheckUid;
+      return fn ? fn(selector as string, fp as string) : { ok: "unchecked" as const };
+    },
+    [entry.css, entry.fp],
+    { frameId: entry.frameId },
+  );
+  if (check.ok !== false) return entry;
+  const why =
+    check.reason === "changed"
+      ? "the page changed since the snapshot and this uid now points at a different element (a list may have re-sorted or gained a row)"
+      : check.reason === "ambiguous"
+        ? `ambiguous selector: ${check.matches ?? "several"} elements now match this uid's selector`
+        : check.reason === "not_found"
+          ? "the element this uid named is gone"
+          : "this uid's selector no longer parses";
+  throw new Error(`uid "${uid}": ${why}, so nothing was done. Take a fresh snapshot and use the new uid.`);
 }
 
 function requireLocatorParams(raw: unknown): {
@@ -1765,7 +1815,7 @@ export const handlers: Record<string, Handler> = {
     const params = raw as UidActionParams;
     const tabId = requireNumber(params?.tabId, "tabId");
     const uid = requireString(params?.uid, "uid");
-    const entry = await lookupUidEntry(tabId, uid);
+    const entry = await lookupUidForAction(tabId, uid);
     if (params.human) return runHumanAction("click", tabId, params, { selector: entry.css }, entry.frameId);
     return withFeedback(tabId, async () =>
       executeInMain(
@@ -1803,7 +1853,7 @@ export const handlers: Record<string, Handler> = {
   [Methods.DomMoveMouse]: async (raw): Promise<MoveMouseResult> => {
     const { tabId, uid, ...opts } = raw as MoveMouseParams;
     requireNumber(tabId, "tabId");
-    const entry = uid === undefined ? undefined : await lookupUidEntry(tabId, uid);
+    const entry = uid === undefined ? undefined : await lookupUidForAction(tabId, uid);
     const frameId = entry?.frameId;
     await ensureHumanInjected(tabId, frameId);
     const before = await browser.tabs.get(tabId);
@@ -1823,7 +1873,7 @@ export const handlers: Record<string, Handler> = {
     const tabId = requireNumber(params?.tabId, "tabId");
     if ((params.uid !== undefined) === (params.locator !== undefined))
       throw new Error("provide exactly one of uid or locator");
-    const entry = params.uid === undefined ? undefined : await lookupUidEntry(tabId, requireString(params.uid, "uid"));
+    const entry = params.uid === undefined ? undefined : await lookupUidForAction(tabId, requireString(params.uid, "uid"));
     const target = entry ? { selector: entry.css } : { locator: requireLocatorParams(raw).locator };
     await ensureHumanInjected(tabId, entry?.frameId);
     const json = await executeInIsolated<string>(tabId, async arg => {
@@ -1837,7 +1887,7 @@ export const handlers: Record<string, Handler> = {
     const params = raw as UidActionParams;
     const tabId = requireNumber(params?.tabId, "tabId");
     const uid = requireString(params?.uid, "uid");
-    const entry = await lookupUidEntry(tabId, uid);
+    const entry = await lookupUidForAction(tabId, uid);
     if (params.human) return runHumanAction("hover", tabId, params, { selector: entry.css }, entry.frameId);
     return withFeedback(tabId, async () =>
       executeInMain(
@@ -1854,7 +1904,7 @@ export const handlers: Record<string, Handler> = {
     const tabId = requireNumber(params?.tabId, "tabId");
     const uid = requireString(params?.uid, "uid");
     if (typeof params.value !== "string") throw new Error("value must be a string");
-    const entry = await lookupUidEntry(tabId, uid);
+    const entry = await lookupUidForAction(tabId, uid);
     return withFeedback(tabId, async () => {
       const result = await runFillLike(
         tabId,
@@ -1872,7 +1922,7 @@ export const handlers: Record<string, Handler> = {
     if (!Array.isArray(params.fields)) throw new Error("fields must be an array");
     const groups = new Map<number | undefined, Array<{ selector: string; value: string }>>();
     for (const field of params.fields) {
-      const entry = await lookupUidEntry(tabId, field.uid);
+      const entry = await lookupUidForAction(tabId, field.uid);
       const list = groups.get(entry.frameId) ?? [];
       list.push({ selector: entry.css, value: field.value });
       groups.set(entry.frameId, list);
@@ -1890,8 +1940,8 @@ export const handlers: Record<string, Handler> = {
     const tabId = requireNumber(params?.tabId, "tabId");
     const fromUid = requireString(params?.fromUid, "fromUid");
     const toUid = requireString(params?.toUid, "toUid");
-    const from = await lookupUidEntry(tabId, fromUid);
-    const to = await lookupUidEntry(tabId, toUid);
+    const from = await lookupUidForAction(tabId, fromUid);
+    const to = await lookupUidForAction(tabId, toUid);
     if (from.frameId !== to.frameId) throw new Error("cannot drag across frames");
     return withFeedback(tabId, async () =>
       executeInMain(
@@ -1988,7 +2038,7 @@ export const handlers: Record<string, Handler> = {
     let selector: string | null = null;
     let frameId: number | undefined;
     if (typeof p.uid === "string") {
-      const entry = await lookupUidEntry(tabId, p.uid);
+      const entry = await lookupUidForAction(tabId, p.uid);
       selector = entry.css;
       frameId = entry.frameId;
     }

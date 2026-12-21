@@ -3,6 +3,8 @@ export interface UidEntry {
   css: string;
   xpath?: string;
   frameId?: number;
+  /** Identity of the element at snapshot time (fingerprint.ts); checked before every uid action. */
+  fp?: string;
 }
 
 export interface AriaAttributes {

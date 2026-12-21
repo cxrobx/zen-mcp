@@ -1,5 +1,28 @@
 # Changelog
 
+## A uid acts only on the element its snapshot saw (2026-12-20, extension 0.0.32)
+
+Where an element has no stable id, its uid's selector is positional (`li:nth-of-type(3) > button`).
+If a new row arrived or a list re-sorted between `take_snapshot` and the action, the selector
+still matched exactly one element, so the T315 ambiguity check passed, and the action landed on
+the wrong row. Measured live on a mail-like fixture before the fix: with one row inserted above,
+an Archive meant for Sender 3 archived Sender 2.
+
+- The snapshot records a fingerprint for each uid (`extension/src/snapshot/fingerprint.ts`): tag,
+  role, name and the text of the row-like ancestor (`tr`, `li`, `[role=row]`, …), hashed. The row
+  text is what tells one row's identical "Archive" button from the next.
+- `click_by_uid`, `hover_by_uid`, `fill_by_uid`, `fill_form_by_uid`, `drag_by_uid_to_uid`,
+  `move_mouse`/`open_link_in_tab` with a uid, and trusted input by uid recompute it in the page
+  (in the uid's own frame) right before acting, and refuse with "the page changed since the
+  snapshot … nothing was done" on any difference. Typed input values are not part of the
+  identity, so filling a field twice still works. `scroll`, `resolve_uid_to_selector` and reads
+  are not checked. A uid from a snapshot persisted by an older extension is acted on as before.
+- A false alarm (a row whose text changes on its own, such as a relative time) costs one fresh
+  snapshot. The page can still rewrite itself to defeat this; it guards against accidents, not a
+  hostile page.
+- Live probe: `node scripts/probe-uid-identity.mjs` (row inserted and row removed, top frame and
+  same-origin iframe, no false alarm on an unchanged page).
+
 ## `read_urls`, `run_script`, and `batch` follows the tab it opens (2026-12-19, server only)
 
 `batch` was rarely used: the MCP instructions never mentioned it, and it could not use an
