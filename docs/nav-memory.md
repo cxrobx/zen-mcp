@@ -106,3 +106,17 @@ See [the audited browser benchmark](browser-task-benchmark-results.md) for the i
 `npm run eval:browser` uses eight public demo tasks through the live Zen extension, with production capture disabled and a scratch memory service. Scripted warmups are independently checked before supported selector notes receive state/value proofs. The full bank is then frozen, hashed, and copied unchanged into every memory-off/on pair. No notes are learned or promoted during scored trials. The oracle checks the requested result, including three adds followed by one removal and the named table row; it is never shown to the model.
 
 To reuse exactly the same bank, set `ZEN_BENCH_BANK=/private/tmp/your-bank.json`. `ZEN_BENCH_TRAIN_ONLY=1` creates a bank without scored trials; `ZEN_BENCH_BANK_OUTPUT` chooses its destination. Reports default to temporary files with mode 0600. Tool schemas are derived from the real Zod schemas. Each run has a fresh model context, its own background tab, at most 12 tool calls, and alternating condition order. Run `node scripts/audit-browser-benchmark.mjs <report> <audit>` to exclude whole matched pairs affected by runner failures. Read the audited report before drawing performance conclusions; a small demo benchmark cannot establish broad reliability.
+
+## Rules for changing this code
+
+- **Capture stays structural.** Never add generic text hints, fill/type/select values, find queries, page content, evaluated code, cookie or storage values, or arbitrary error messages to `NavEventRecord`.
+- **Keep the distiller locked down.** The telemetry is untrusted, so production runs keep the empty temporary cwd, `--safe-mode`, `--tools ""`, schema-constrained output, minimal environment, timeout and `--no-session-persistence`. Don't add an agentic fallback.
+- **Dev hosts are excluded by design** (`isDevHost`, `shared/src/nav-redact.ts`), at both capture and validation. The host key has no port, so every localhost project would share one set of notes. Missing notes for a dev server is correct.
+- **Don't flatten `KIND_WEIGHT`** (`daemon/src/nav-memory/ranking.ts`). Workflow and timing notes are the easiest to reinforce and would crowd out tool-tips and anti-patterns.
+- **Keep both consolidation mechanisms**, and require exact host, scope, kind, polarity, `pageKey` and observed tool/locator on every merge route. Similar embeddings or a valid `reinforces` index never override that.
+- **`reinforces` takes positional integers only**, within the list shown. Note ids would be spoofable.
+- **A successful action is not confirmation.** Feedback needs a live check, and only a meaningful state or value check promotes a candidate. The caller is responsible for its relevance to the note. Don't add page prose or free-text reasons to evidence. Distillation can't clear an obsolete status.
+- **Keep raw paths redacted.** Include `pageKey` in structural records, automatic queries and live feedback; a legacy client without it fails closed. Split per-session work by host and `pageKey`.
+- **New selector notes** need an exactly observed tool and locator and a generated summary. Never infer a control's purpose from a CSS locator.
+- **`sessions/done/` is the usage history, not garbage.** Don't turn the archive step in `completeWork` back into a delete.
+- **Browser eval banks are frozen** across all off/on runs. Never adapt a bank to scored outcomes.
