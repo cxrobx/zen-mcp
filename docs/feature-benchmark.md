@@ -94,3 +94,21 @@ a save that succeeded. The agents reloaded the page, saw the field back at its h
 "Old Name", and concluded the save failed. Both conditions hit it, so it doesn't favour one,
 but a second run should render the saved name so a reload tells the truth.
 
+### Gate 3: 30-day review of network capture (run 2026-12-22, about 12 hours before the 30 days were up)
+
+`python3 -I scripts/zen-baseline.py 2026-11-22`, leaving out 4 sessions whose Bash calls ran
+`scripts/probe-*.mjs` or `scripts/feature-benchmark.mjs`. Mini transcripts only, like the baseline.
+The laptop was awake and `zen-usage.py --laptop` found no Zen sessions there.
+
+| | Baseline (09-23 to 11-22) | 30 days after |
+|---|---:|---:|
+| Sessions / Zen steps | 62 / 1,742 | 119 / 9,299 |
+| `network_uses` | 0 | 43 (12 sessions) |
+| `evaljs_network_peek` per 1k steps | 20.1 | 8.1 |
+| `click_then_confirm_loop` per 1k steps | 28.7 | 26.6 |
+| Both, per 1k steps | 48.8 | 34.6 |
+
+**Network capture: keep.** It was used on real tasks and both target counts fell. Most of the drop is
+the hand-rolled `evaluate_script` request checks; the click-then-confirm loop barely moved, so
+the request lines on click results are not clearly changing that habit. Counting the 4 left-out
+sessions too gives 34.5, the same answer.
