@@ -1,5 +1,17 @@
 # Changelog
 
+## Two misleading errors now say what went wrong (2026-12-24, server and helper)
+
+- **"Result is non-structured-clonable data" on a click was an invalid selector.** Agents wrote
+  Playwright's `css:[role=dialog] >> text:Save`, which this grammar doesn't have. It reached the
+  page as invalid CSS, `querySelectorAll` threw a DOMException, and Firefox can't pass one back.
+  Nothing had been clicked. A `>>` chain is now refused as `BAD_SELECTOR`, and any other invalid
+  selector gets the same explanation. `>>>` (shadow roots) is unchanged.
+- **`use_saved_login` without Screen Recording said `STALE`.** macOS attributes the capture to the
+  app the session runs in, so sessions started by an app without the grant could never read the
+  dropdown. The helper's `front` now reports `screenRecording`, and the tool refuses with
+  `BAD_PERMS` before clicking anything. Rebuild the helper with `native/build.sh`.
+
 ## A uid acts only on the element its snapshot saw (2026-12-20, extension 0.0.32)
 
 Where an element has no stable id, its uid's selector is positional (`li:nth-of-type(3) > button`).

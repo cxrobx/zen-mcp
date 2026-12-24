@@ -158,6 +158,19 @@ test("a locked screen refuses before any browser call", async () => {
   assert.deepEqual(daemon.calls, []);
 });
 
+test("no Screen Recording: refused as a permission before any browser call, never as STALE", async () => {
+  const log = join(dir, "perms.log");
+  process.env.ZEN_MCP_INPUT_HELPER = fakeHelper("perms", '{"bundleId":"com.example.other","pid":1,"locked":false,"screenRecording":false}', log);
+  const daemon = recordingDaemon();
+  await assert.rejects(useSavedLogin(daemon, 7, {}), (err) => {
+    assert.equal(err.code, "BAD_PERMS");
+    assert.match(err.message, /Screen Recording is not granted/);
+    assert.match(err.message, /Nothing was clicked/);
+    return true;
+  });
+  assert.deepEqual(daemon.calls, []);
+});
+
 test("Zen not frontmost: the trusted click is refused and nothing is chosen", async () => {
   const log = join(dir, "front.log");
   process.env.ZEN_MCP_INPUT_HELPER = fakeHelper("front", '{"bundleId":"com.example.other","pid":4242,"locked":false}', log);

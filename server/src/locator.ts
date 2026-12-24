@@ -14,7 +14,7 @@ export function parseLocator(spec: string): ParsedLocator {
     return { kind: "xpath", expression: trimmed.slice(6) };
   }
   if (trimmed.startsWith("css:")) {
-    return { kind: "css", selector: trimmed.slice(4) };
+    return cssLocator(trimmed.slice(4));
   }
   if (trimmed.startsWith("text:")) {
     const text = trimmed.slice(5);
@@ -37,7 +37,22 @@ export function parseLocator(spec: string): ParsedLocator {
   if (trimmed.startsWith("role:")) {
     return parseRoleLocator(trimmed.slice(5));
   }
-  return { kind: "css", selector: trimmed };
+  return cssLocator(trimmed);
+}
+
+// Playwright's `css:[role=dialog] >> text:Save` is not in this grammar. Passed through, it is an
+// invalid CSS selector, and the page call then died as "result is non-structured-clonable data"
+// (2026-12-21). ` >>> ` is ours (it crosses a shadow root), and `>>` inside a quoted string is text.
+function cssLocator(selector: string): ParsedLocator {
+  const unquoted = selector.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, "");
+  if (/(?<!>)>>(?!>)/.test(unquoted)) {
+    throw new ZenToolError(
+      "BAD_SELECTOR",
+      "`>>` can't chain locators here, so nothing was done",
+      `Use one locator that covers both parts, e.g. xpath://*[@role='dialog']//button[normalize-space(.)='Save'], or take_snapshot and act by uid.`,
+    );
+  }
+  return { kind: "css", selector };
 }
 
 function parseRoleLocator(spec: string): ParsedLocator {

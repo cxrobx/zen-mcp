@@ -8,7 +8,8 @@
 //
 //   zen-mcp-input front
 //       -> {"bundleId":..., "pid":..., "locked":bool} of the frontmost app; locked is the
-//          session's screen lock, under which no app can be brought in front of loginwindow
+//          session's screen lock, under which no app can be brought in front of loginwindow;
+//          screenRecording is whether `capture` would be allowed to read the screen
 //   zen-mcp-input click --x <css px> --y <css px> --dpr <devicePixelRatio>
 //                       --expect-bundle <bundle id> [--restore-pid <pid>]
 //   zen-mcp-input key --key <name> [--mods cmd,shift,alt,ctrl]
@@ -113,7 +114,8 @@ if command == "front" {
     let app = frontmost()
     let idle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: CGEventType(rawValue: ~0)!)
     var state: [String: Any] = ["bundleId": app?.bundleIdentifier ?? "", "pid": Int(app?.processIdentifier ?? 0),
-                                "locked": screenLocked(), "idleSeconds": idle]
+                                "locked": screenLocked(), "idleSeconds": idle,
+                                "screenRecording": CGPreflightScreenCaptureAccess()]
     if let loc = CGEvent(source: nil)?.location {
         let screen = NSScreen.screens.first { displayBounds($0).contains(loc) }
         state["cursor"] = ["x": loc.x, "y": loc.y]
@@ -143,6 +145,9 @@ if command == "restore" {
 
 if command == "capture" {
     if screenLocked() { refuse("screen_locked") }
+    // Without the permission screencapture fails with "could not create image from rect", which
+    // reads like a bad region. Say what it is.
+    if !CGPreflightScreenCaptureAccess() { refuse("screen_recording_not_granted") }
     guard let xs = args["x"], let ys = args["y"], let ws = args["w"], let hs = args["h"],
           let x = Double(xs), let y = Double(ys), let w = Double(ws), let h = Double(hs),
           let dpr = Double(args["dpr"] ?? ""), dpr > 0, let out = args["out"], let expect = args["expect-bundle"] else {

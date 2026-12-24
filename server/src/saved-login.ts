@@ -254,6 +254,20 @@ export interface SavedLoginResult {
   image?: string;
 }
 
+/**
+ * The dropdown can only be read from a screen capture, so without Screen Recording no login can
+ * ever be chosen. macOS attributes the capture to the app this session runs in (Terminal,
+ * T3 Code), not to the helper, so that app needs the grant. Until 2026-12-24 this came back as a
+ * STALE "screencapture_failed", which invited retries that could not work.
+ */
+function screenRecordingRefusal(done: string): ZenToolError {
+  return new ZenToolError(
+    "BAD_PERMS",
+    `use_saved_login: Screen Recording is not granted to the app this session runs in, so the saved-login dropdown can't be read. ${done}`,
+    "Retrying won't help. Ask the user to turn on System Settings > Privacy & Security > Screen & System Audio Recording for the app that started this session (the terminal, or T3 Code) and reopen that app, or to pick the login in Zen themselves.",
+  );
+}
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function key(name: string): Promise<void> {
@@ -280,6 +294,7 @@ async function capture(point: TrustedPointResult, dir: string, n: number): Promi
     "--out", file,
     "--expect-bundle", ZEN_BUNDLE_ID,
   ]);
+  if (r.reason === "screen_recording_not_granted") throw screenRecordingRefusal("Nothing was chosen.");
   if (r.ok !== true) {
     throw new ZenToolError(
       "STALE",
@@ -299,6 +314,8 @@ export async function useSavedLogin(
   const before = await runHelper(["front"]);
   const locked = lockedRefusal(before, "click");
   if (locked) throw locked;
+  // Checked before anything is clicked. An older helper build doesn't report it.
+  if (before.screenRecording === false) throw screenRecordingRefusal("Nothing was clicked.");
   const restorePid = before.bundleId === ZEN_BUNDLE_ID ? 0 : typeof before.pid === "number" ? before.pid : 0;
 
   const field = await locateField(daemon, tabId, opts.selector);

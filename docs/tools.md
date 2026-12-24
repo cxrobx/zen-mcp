@@ -80,7 +80,7 @@ Firefox (and so Zen) autofills a saved login only on an **exact origin** match. 
 4. With `account`, the row whose username matches (case-insensitive, OCR-tolerant); without, the only username when there is exactly one. Anything else stops and returns the rows and the image so the agent can ask. Then trusted ArrowDown to the row and Enter.
 5. Verification by value **length** only (username/password filled or empty, and whether the username length matches the chosen account). No value is read back, returned or logged, and nothing is submitted.
 
-It refuses like any trusted input (screen locked, Zen not frontmost, field covered) and hands focus back to the app that was in front. The capture needs Screen Recording for the process running the MCP server (the terminal); without it the image is blank and no rows are read. Code: `server/src/saved-login.ts`; tests: `scripts/saved-login.test.mjs` (`npm run test:saved-login`).
+It refuses like any trusted input (screen locked, Zen not frontmost, field covered) and hands focus back to the app that was in front. The capture needs Screen Recording for the app the session runs in (the terminal, or T3 Code), because macOS attributes it to that app and not to the helper. Without the grant the tool refuses with `BAD_PERMS` before clicking anything. Code: `server/src/saved-login.ts`; tests: `scripts/saved-login.test.mjs` (`npm run test:saved-login`).
 
 ## Credential masking: no tool returns a key
 

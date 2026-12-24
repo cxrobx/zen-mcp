@@ -222,8 +222,18 @@ export function missingTargetHint(err: unknown): string | undefined {
   }
 }
 
+/**
+ * An invalid CSS selector makes the page throw a DOMException, which Firefox can't pass back
+ * from executeScript, so it arrives as "result is non-structured-clonable data". Interaction
+ * results are JSON strings, so a successful click never ends this way.
+ */
+export function unclonableHint(err: unknown): string | undefined {
+  if (!(err instanceof Error) || !/non-structured-clonable/i.test(err.message)) return;
+  return "Error [BAD_SELECTOR]: the page call ended in a value the browser can't pass back. With a selector, that means the CSS selector is invalid and nothing was done: fix it (see the locator grammar) or act by uid. With evaluate_script, return a JSON-serializable value.";
+}
+
 function fail(err: unknown): ToolResponse {
-  const hint = missingTargetHint(err);
+  const hint = missingTargetHint(err) ?? unclonableHint(err);
   if (hint) return { isError: true, content: [{ type: "text", text: hint }] };
 
   if (err instanceof ZenToolError) {
