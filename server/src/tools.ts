@@ -3335,7 +3335,7 @@ export function registerTools(
       inputSchema: {
         ...targetShape(),
         kind: z.enum(["local", "session"]),
-        items: z.record(z.string()),
+        items: z.record(z.string(), z.string()),
       },
     },
     async ({ pageIdx, tabId, expectTabSet, kind, items }) => {
